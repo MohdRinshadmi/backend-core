@@ -9,9 +9,23 @@ A complete, first-principles backend engineering course. Every topic lives in it
 1. Start at **Module 01 → Topic 01 (HTTP)**.
 2. Read the topic's `README.md` top to bottom.
 3. Do the exercises and the mini-project.
-4. Take the quiz, then say **"next"** to unlock the following topic.
+4. Answer the interview questions from memory, then move to the next topic.
 
-Each topic README follows the **same fixed template**:
+In Modules 01 to 10, every topic folder is a study kit:
+
+| File | Use it to |
+|------|-----------|
+| `README.md` | Learn: analogy, how it works, code, production, mistakes, summary, quiz |
+| `code/` | Run it: scripts check their own results |
+| `exercises.md`, `solutions.md` | Practise |
+| `problems.md` | Go further, without solutions |
+| `notes.md`, `cheatsheet.md` | Revise |
+| `interview.md` | Prepare, from basic to advanced |
+| `resources.md` | Read the original sources |
+
+Topics in later modules have the lesson, and some have code. Their other files are added module by module.
+
+Module 01 → Topic 01 (HTTP) is the long-form version, with the **full template**:
 
 - What it is · Why it exists · Problem it solves · History
 - How it works internally · Step-by-step execution flow
@@ -36,8 +50,8 @@ Each topic README follows the **same fixed template**:
 | 06 | [Backend Architecture](06-backend-architecture/) | Monolith, microservices, CQRS, event sourcing, queues, Kafka… |
 | 07 | [Performance & Scalability](07-performance-scalability/) | Scaling, load balancing, rate limiting, circuit breakers, event loop… |
 | 08 | [Security](08-security/) | CORS, CSRF, XSS, injection, TLS, secrets… |
-| 09 | [Background Processing](09-background-processing/) | Cron, job queues, BullMQ, retries, scheduling… |
-| 10 | [Search & File Handling](10-search-file-handling/) | Uploads, S3, streaming, Elasticsearch… |
+| 09 | [Background Processing](09-background-processing/) | Job queues, BullMQ, retries, long jobs, cron, fairness, workflows… |
+| 10 | [Search & File Handling](10-search-file-handling/) | Uploads, S3, downloads, images, full-text search, Elasticsearch, index sync, relevance… |
 | 11 | [DevOps](11-devops/) | Docker, Kubernetes, CI/CD, Terraform… |
 | 12 | [Monitoring](12-monitoring/) | Logging, Prometheus, Grafana, ELK, OpenTelemetry… |
 | 13 | [Testing](13-testing/) | Unit, integration, e2e, Jest, mocking… |
