@@ -11,7 +11,7 @@ A complete, first-principles backend engineering course. Every topic lives in it
 3. Do the exercises and the mini-project.
 4. Answer the interview questions from memory, then move to the next topic.
 
-In Modules 01 to 10, every topic folder is a study kit:
+In Modules 01 to 15, every topic folder is a study kit:
 
 | File | Use it to |
 |------|-----------|
@@ -54,9 +54,9 @@ Module 01 → Topic 01 (HTTP) is the long-form version, with the **full template
 | 10 | [Search & File Handling](10-search-file-handling/) | Uploads, S3, downloads, images, full-text search, Elasticsearch, index sync, relevance… |
 | 11 | [DevOps](11-devops/) | Docker, Kubernetes, CI/CD, Terraform… |
 | 12 | [Monitoring](12-monitoring/) | Logging, Prometheus, Grafana, ELK, OpenTelemetry… |
-| 13 | [Testing](13-testing/) | Unit, integration, e2e, Jest, mocking… |
-| 14 | [Production Engineering](14-production-engineering/) | Config, feature flags, deploys, health checks… |
-| 15 | [Development Workflow](15-development-workflow/) | Git, PRs, reviews, linting, conventional commits… |
+| 13 | [Testing](13-testing/) | Strategy, unit tests, mocks and fakes, integration, API, contracts, e2e, test data, property-based, coverage and mutation… |
+| 14 | [Production Engineering](14-production-engineering/) | Config, feature flags, startup, blast radius, capacity, disaster recovery, chaos, incidents… |
+| 15 | [Development Workflow](15-development-workflow/) | Git internals, branching, rebase and bisect, conventional commits, PRs and reviews, linting, hooks, dependencies… |
 | 16 | [Capstone](16-capstone/) | Production-grade system combining everything |
 
 ## Progress tracker
