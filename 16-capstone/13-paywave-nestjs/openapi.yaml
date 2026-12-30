@@ -1,0 +1,1978 @@
+openapi: 3.1.0
+info:
+  title: PayWave API
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    A wallet: people put money in, send it to each other, and take it out. The rules for errors, pagination and idempotency are in the
+    [baseline](../BASELINE.md). The bank that PayWave calls is in [bank.yaml](bank.yaml).
+
+
+    **Only HTTPS.** TLS 1.2 or newer, with `Strict-Transport-Security`. Plain HTTP answers with `308` to the same path on HTTPS.
+
+
+    **Writing and reading are two sides.** A write is an event in the ledger, and has a position. Reading comes from projections, which are
+    usually some milliseconds behind. If you want to see your own write, send its `Ledger-Position` back as `Min-Ledger-Position`.
+
+
+    **What is promised**
+
+
+    * The sum of all accounts is 0 at every position.
+
+    * No wallet is ever below 0.
+
+    * What was written is never changed. A mistake is corrected with a new entry.
+
+    * No event contains a name, an email, a phone number, an IBAN or a note.
+
+
+    **The second factor.** Five wrong codes in a row lock all codes of this account for `MFA_LOCK_SECONDS`. Passkeys still work.
+
+
+    **Limits.** 16 KB for a body.
+
+
+    **Order of checks.** Body size (`413`), token or key (`401`), rate and lock (`429`), broken JSON and a missing key (`400`), input
+    (`422`), existence (`404`), state (`409`), code or passkey (`401`).
+servers:
+  - url: https://localhost:8443
+    description: The gateway in the kind cluster
+tags:
+  - name: account
+    description: Who I am
+  - name: second factor
+    description: Authenticator app, recovery codes, passkeys
+  - name: wallet
+    description: My money
+  - name: bank
+    description: Called by the bank
+  - name: operations
+    description: Health, books, projections and reconciliation
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness of the API
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        "503":
+          description: "`not_ready`, also while the service is stopping"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit of the copy that answers
+      description: During a canary release, two different commits answer.
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - revision
+                properties:
+                  version:
+                    type: string
+                  revision:
+                    type: string
+                    description: Git commit
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. Not reachable from outside of the cluster.
+      security: []
+      description: Every service has this route. Prometheus reads it inside of the cluster. The gateway answers `404`.
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /accounts:
+    post:
+      tags:
+        - account
+      operationId: createAccount
+      summary: Open an account with an empty wallet
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - email
+                - password
+                - display_name
+                - phone
+              properties:
+                email:
+                  type: string
+                  format: email
+                  maxLength: 254
+                password:
+                  type: string
+                  minLength: 12
+                  maxLength: 200
+                display_name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                phone:
+                  type: string
+                  pattern: ^\+[1-9][0-9]{7,14}$
+                  examples:
+                    - "+4915112345678"
+                  description: E.164. Others can send money to it
+              additionalProperties: false
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "409":
+          description: "`account_exists`, for a known email or phone. It does not say which one"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /auth/login:
+    post:
+      tags:
+        - account
+      operationId: login
+      summary: Sign in
+      description: "A session ends after `SESSION_SECONDS`. There is no refresh: a wallet asks again."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - email
+                - password
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+              additionalProperties: false
+      responses:
+        "200":
+          description: Signed in
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Session"
+        "401":
+          description: "`invalid_credentials`. The same answer, equally fast, for an unknown email and for a wrong password"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`rate_limited`, after ten wrong passwords for one email"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /auth/logout:
+    post:
+      tags:
+        - account
+      operationId: logout
+      summary: Sign out. The token is worth nothing when the answer comes
+      responses:
+        "204":
+          description: Signed out
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me:
+    get:
+      tags:
+        - account
+      operationId: getMe
+      summary: My account. Phone and IBAN are masked
+      responses:
+        "200":
+          description: Me
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/closure:
+    post:
+      tags:
+        - account
+      operationId: closeAccount
+      summary: Close my account for ever
+      description: "Email, name, phone and IBAN are deleted at once. The entries of the ledger stay, because they contain none of these. Others
+        see `display_name: null` in their statements."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+              properties:
+                password:
+                  type: string
+              additionalProperties: false
+      responses:
+        "204":
+          description: Closed
+        "401":
+          description: "`invalid_credentials`, or `unauthenticated`"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`wallet_not_empty`, or a transfer is still open"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/bank-account:
+    put:
+      tags:
+        - account
+      operationId: setBankAccount
+      summary: Where payouts go
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - iban
+                - code
+              properties:
+                iban:
+                  type: string
+                  minLength: 15
+                  maxLength: 34
+                  description: The check digits must be right
+                code:
+                  $ref: "#/components/schemas/Code"
+              additionalProperties: false
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          description: "`invalid_code`: wrong, or used before"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`mfa_not_set_up`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`mfa_locked`: five wrong codes in a row. Not even a right one helps now"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/totp:
+    post:
+      tags:
+        - second factor
+      operationId: startTotp
+      summary: Begin with an authenticator app
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+              properties:
+                password:
+                  type: string
+              additionalProperties: false
+      responses:
+        "200":
+          description: Shown only here. Nothing is active yet
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - secret
+                  - otpauth_uri
+                properties:
+                  secret:
+                    type: string
+                    description: Base32
+                  otpauth_uri:
+                    type: string
+        "401":
+          description: "`invalid_credentials`, or `unauthenticated`"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`mfa_already_enrolled`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/totp/confirm:
+    post:
+      tags:
+        - second factor
+      operationId: confirmTotp
+      summary: Prove that the app works, and get recovery codes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - code
+              properties:
+                code:
+                  $ref: "#/components/schemas/Code"
+              additionalProperties: false
+      responses:
+        "200":
+          description: The second factor is active
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - recovery_codes
+                properties:
+                  recovery_codes:
+                    type: array
+                    items:
+                      type: string
+                    minItems: 10
+                    maxItems: 10
+                    description: Each one works once, everywhere where a code is asked for. Shown only here
+        "401":
+          description: "`invalid_code`: wrong, or used before"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`mfa_already_enrolled`, or `mfa_not_started`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`mfa_locked`: five wrong codes in a row. Not even a right one helps now"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/totp/removal:
+    post:
+      tags:
+        - second factor
+      operationId: removeTotp
+      summary: Remove the app, all recovery codes and all passkeys
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+                - code
+              properties:
+                password:
+                  type: string
+                code:
+                  $ref: "#/components/schemas/Code"
+              additionalProperties: false
+      responses:
+        "204":
+          description: Removed
+        "401":
+          description: "`invalid_credentials`, `invalid_code`, or `unauthenticated`"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`mfa_not_set_up`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`mfa_locked`: five wrong codes in a row. Not even a right one helps now"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/passkeys/options:
+    post:
+      tags:
+        - second factor
+      operationId: startPasskey
+      summary: Begin with a passkey
+      description: Needs a code. Otherwise, somebody with a stolen password would add a key of their own.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+                - code
+              properties:
+                password:
+                  type: string
+                code:
+                  $ref: "#/components/schemas/Code"
+              additionalProperties: false
+      responses:
+        "200":
+          description: "`PublicKeyCredentialCreationOptionsJSON` of WebAuthn. The challenge works once, for 5 minutes"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebAuthnOptions"
+        "401":
+          description: "`invalid_credentials`, `invalid_code`, or `unauthenticated`"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`mfa_not_set_up`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`mfa_locked`: five wrong codes in a row. Not even a right one helps now"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/passkeys:
+    post:
+      tags:
+        - second factor
+      operationId: addPasskey
+      summary: Save the new passkey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+                - credential
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                credential:
+                  type: object
+                  description: "`RegistrationResponseJSON` of WebAuthn"
+              additionalProperties: false
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Passkey"
+        "401":
+          description: "`invalid_passkey`: wrong challenge, origin or relying party, or no user verification"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - second factor
+      operationId: listPasskeys
+      summary: My passkeys, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Passkey"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/passkeys/{passkey_id}:
+    parameters:
+      - $ref: "#/components/parameters/PasskeyId"
+    delete:
+      tags:
+        - second factor
+      operationId: removePasskey
+      summary: Remove a passkey
+      responses:
+        "204":
+          description: Removed
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /wallet:
+    get:
+      tags:
+        - wallet
+      operationId: getWallet
+      summary: My balance, now or in the past
+      parameters:
+        - $ref: "#/components/parameters/At"
+        - $ref: "#/components/parameters/MinLedgerPosition"
+      responses:
+        "200":
+          description: The balance
+          headers:
+            Ledger-Position:
+              $ref: "#/components/headers/LedgerPosition"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Wallet"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`projection_behind`: the position in `Min-Ledger-Position` was not reached within 2 seconds"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /wallet/entries:
+    get:
+      tags:
+        - wallet
+      operationId: listEntries
+      summary: My statement, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/MinLedgerPosition"
+      responses:
+        "200":
+          description: One page
+          headers:
+            Ledger-Position:
+              $ref: "#/components/headers/LedgerPosition"
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Entry"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`projection_behind`: the position in `Min-Ledger-Position` was not reached within 2 seconds"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /transfers:
+    post:
+      tags:
+        - wallet
+      operationId: createTransfer
+      summary: Send money
+      description: >-
+        To another wallet: the money is there when the answer comes. To my bank account: a payout, which takes longer.
+
+
+        **A confirmation is needed** if one of these is true:
+
+
+        * the money goes to a bank account
+
+        * the amount is more than `STEP_UP_ABOVE_MINOR`
+
+        * the amount, together with everything that was sent *without* a confirmation in the last 24 hours, is more than
+        `STEP_UP_ABOVE_MINOR`
+
+
+        Then the status is `needs_confirmation`, and no money has moved. Who has no second factor gets `409 mfa_not_set_up`.
+
+
+        The balance is checked when the money moves. So a transfer can be confirmed, and still end with `insufficient_funds`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferInput"
+      responses:
+        "201":
+          description: Done, or waiting for a confirmation
+          headers:
+            Ledger-Position:
+              $ref: "#/components/headers/LedgerPosition"
+            Idempotent-Replayed:
+              $ref: "#/components/headers/Replayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "400":
+          description: "`idempotency_key_required`, or `malformed_json`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          description: "`recipient_not_found`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`insufficient_funds`, `mfa_not_set_up`, `bank_account_missing`, `same_wallet`, or `idempotency_request_in_progress`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`rate_limited`, after `RECIPIENT_MISSES_PER_HOUR` unknown recipients: nobody may try out phone numbers"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: "`ledger_unavailable`. Nothing has happened, or it is not known. Try again with the same key"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /transfers/{transfer_id}:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    get:
+      tags:
+        - wallet
+      operationId: getTransfer
+      summary: One transfer, for its sender
+      responses:
+        "200":
+          description: The transfer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /transfers/{transfer_id}/passkey-options:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    post:
+      tags:
+        - wallet
+      operationId: startPasskeyConfirmation
+      summary: Begin to confirm with a passkey
+      description: "The challenge belongs to this transfer: amount, currency and recipient are part of it. An answer for another transfer is worth
+        nothing."
+      responses:
+        "200":
+          description: "`PublicKeyCredentialRequestOptionsJSON` of WebAuthn"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebAuthnOptions"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`not_waiting`, or `no_passkey`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /transfers/{transfer_id}/confirmation:
+    parameters:
+      - $ref: "#/components/parameters/TransferId"
+    post:
+      tags:
+        - wallet
+      operationId: confirmTransfer
+      summary: Confirm this transfer, and no other one
+      description: Send exactly one of the two fields. If two confirmations come at once, the money moves once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConfirmationInput"
+      responses:
+        "200":
+          description: The money has moved, or is on its way to the bank
+          headers:
+            Ledger-Position:
+              $ref: "#/components/headers/LedgerPosition"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "401":
+          description: "`invalid_code`, `invalid_passkey`, or `unauthenticated`"
+          headers:
+            WWW-Authenticate:
+              $ref: "#/components/headers/WWWAuthenticate"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`not_waiting`: confirmed before, or too late. `insufficient_funds`: this ends the transfer"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`mfa_locked`: five wrong codes in a row. Not even a right one helps now"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: "`ledger_unavailable`. Nothing has happened, or it is not known. Try again with the same key"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /bank/deposits:
+    post:
+      tags:
+        - bank
+      operationId: createDeposit
+      summary: The bank tells us that money has arrived
+      description: "The bank repeats this until it gets an answer. `bank_reference` makes it safe: the second time gives `200` and changes nothing."
+      security:
+        - bank: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - bank_reference
+                - settlement_id
+                - wallet_id
+                - amount
+              properties:
+                bank_reference:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                settlement_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                wallet_id:
+                  type: string
+                amount:
+                  $ref: "#/components/schemas/Money"
+              additionalProperties: false
+      responses:
+        "200":
+          description: Was booked before
+          headers:
+            Ledger-Position:
+              $ref: "#/components/headers/LedgerPosition"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deposit"
+        "201":
+          description: Booked
+          headers:
+            Ledger-Position:
+              $ref: "#/components/headers/LedgerPosition"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Deposit"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          description: "`not_found`: no such wallet, or it is closed. The bank sends the money back"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`reference_reused`: the same reference with other content"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`ledger_unavailable`. Nothing has happened, or it is not known. Try again with the same key"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/ledger:
+    get:
+      tags:
+        - operations
+      operationId: getLedger
+      summary: Do the books agree?
+      description: Calculated from the events, at one position. `total` is always 0, also while thousands of transfers are running.
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: The trial balance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrialBalance"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/wallets/{wallet_id}/check:
+    parameters:
+      - $ref: "#/components/parameters/WalletId"
+    get:
+      tags:
+        - operations
+      operationId: checkWallet
+      summary: Calculate one balance in three ways
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: Three numbers at one position. They are equal, or you have a bug
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WalletCheck"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/projections:
+    get:
+      tags:
+        - operations
+      operationId: listProjections
+      summary: How far the read side is
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: All projections
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Projection"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/projections/{name}/rebuild:
+    post:
+      tags:
+        - operations
+      operationId: rebuildProjection
+      summary: Build a projection again from all events
+      description: Readers do not notice. They get the old one until the new one has caught up.
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/ProjectionName"
+      responses:
+        "202":
+          description: Started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Projection"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`rebuild_running`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/reconciliations:
+    post:
+      tags:
+        - operations
+      operationId: startReconciliation
+      summary: Compare a settlement file of the bank with the ledger
+      security:
+        - operator: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - settlement_id
+              properties:
+                settlement_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+              additionalProperties: false
+      responses:
+        "202":
+          description: Started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reconciliation"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "409":
+          description: "`reconciliation_running` for this settlement"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/reconciliations/{reconciliation_id}:
+    parameters:
+      - $ref: "#/components/parameters/ReconciliationId"
+    get:
+      tags:
+        - operations
+      operationId: getReconciliation
+      summary: How far it is, and what it found
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: The reconciliation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reconciliation"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/reconciliations/{reconciliation_id}/differences:
+    parameters:
+      - $ref: "#/components/parameters/ReconciliationId"
+    get:
+      tags:
+        - operations
+      operationId: listDifferences
+      summary: Every line that does not agree
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/KindFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Difference"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: The token of a session
+    operator:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `OPERATOR_KEY_SHA256`
+    bank:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `BANK_KEY_SHA256`. It opens nothing else
+  headers:
+    RetryAfter:
+      description: Seconds to wait
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: "`Bearer`"
+      required: true
+      schema:
+        type: string
+    Replayed:
+      description: "`true` if this answer was saved for the same key before"
+      schema:
+        type: string
+        enum:
+          - "true"
+    LedgerPosition:
+      description: "For a write: where it is in the ledger. For reading: what the answer contains"
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+  parameters:
+    PasskeyId:
+      name: passkey_id
+      in: path
+      required: true
+      schema:
+        type: string
+    TransferId:
+      name: transfer_id
+      in: path
+      required: true
+      schema:
+        type: string
+    WalletId:
+      name: wallet_id
+      in: path
+      required: true
+      schema:
+        type: string
+    ReconciliationId:
+      name: reconciliation_id
+      in: path
+      required: true
+      schema:
+        type: string
+    ProjectionName:
+      name: name
+      in: path
+      required: true
+      schema:
+        type: string
+        enum:
+          - balances
+          - entries
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      description: "`next_cursor` of the page before"
+      schema:
+        type: string
+    KindFilter:
+      name: kind
+      in: query
+      schema:
+        type: string
+        enum:
+          - missing_in_ledger
+          - missing_at_bank
+          - amount_differs
+          - duplicate_at_bank
+    At:
+      name: at
+      in: query
+      description: The balance at this moment. Not in the future
+      schema:
+        type: string
+        format: date-time
+    MinLedgerPosition:
+      name: Min-Ledger-Position
+      in: header
+      schema:
+        type: integer
+        minimum: 0
+      description: The `Ledger-Position` of my last write. The answer contains at least everything until there
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      description: Required here. See the baseline, section 2. Answers with `409` and `404` are not saved, so the same key can try again
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. No credentials, or wrong ones"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticate"
+    NotFound:
+      description: "`not_found`. It does not exist, or it belongs to somebody else"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413) or
+        `unsupported_media_type` (415)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - instance
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Stable and machine-readable
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - code
+              - message
+            properties:
+              path:
+                type: string
+                examples:
+                  - amount.currency
+              code:
+                type: string
+              message:
+                type: string
+          description: Every invalid field. Only for `validation_failed`
+    Money:
+      type: object
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 1
+          maximum: 100000000
+        currency:
+          type: string
+          const: EUR
+      additionalProperties: false
+    Balance:
+      type: object
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 0
+        currency:
+          type: string
+          const: EUR
+    Code:
+      type: string
+      minLength: 6
+      maxLength: 64
+      description: Six digits of the app (one step early or late is fine), or a recovery code. Both work once
+    Session:
+      type: object
+      required:
+        - access_token
+        - token_type
+        - expires_in
+      properties:
+        access_token:
+          type: string
+          description: Opaque
+        token_type:
+          type: string
+          const: Bearer
+        expires_in:
+          type: integer
+          description: Seconds
+    Me:
+      type: object
+      required:
+        - id
+        - wallet_id
+        - display_name
+        - email
+        - phone_masked
+        - iban_masked
+        - mfa
+        - created_at
+      properties:
+        id:
+          type: string
+        wallet_id:
+          type: string
+        display_name:
+          type: string
+        email:
+          type: string
+        phone_masked:
+          type: string
+          examples:
+            - +49*********78
+        iban_masked:
+          type:
+            - string
+            - "null"
+          examples:
+            - DE****************3000
+        mfa:
+          type: object
+          required:
+            - totp
+            - passkeys
+            - recovery_codes_left
+          properties:
+            totp:
+              type: boolean
+            passkeys:
+              type: integer
+              minimum: 0
+            recovery_codes_left:
+              type: integer
+              minimum: 0
+        created_at:
+          type: string
+          format: date-time
+    WebAuthnOptions:
+      type: object
+      required:
+        - challenge
+      properties:
+        challenge:
+          type: string
+          description: Base64url
+      additionalProperties: true
+    Passkey:
+      type: object
+      required:
+        - id
+        - name
+        - created_at
+        - last_used_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    Wallet:
+      type: object
+      required:
+        - id
+        - balance
+        - position
+        - as_of
+      properties:
+        id:
+          type: string
+        balance:
+          $ref: "#/components/schemas/Balance"
+        position:
+          type: integer
+          minimum: 0
+          description: The ledger position that this answer contains
+        as_of:
+          type: string
+          format: date-time
+    Recipient:
+      oneOf:
+        - type: object
+          required:
+            - type
+            - wallet_id
+          properties:
+            type:
+              type: string
+              const: wallet
+            wallet_id:
+              type: string
+              minLength: 1
+          additionalProperties: false
+        - type: object
+          required:
+            - type
+            - phone
+          properties:
+            type:
+              type: string
+              const: phone
+            phone:
+              type: string
+              pattern: ^\+[1-9][0-9]{7,14}$
+          additionalProperties: false
+        - type: object
+          required:
+            - type
+          properties:
+            type:
+              type: string
+              const: bank_account
+          additionalProperties: false
+    TransferInput:
+      type: object
+      required:
+        - recipient
+        - amount
+      properties:
+        recipient:
+          $ref: "#/components/schemas/Recipient"
+        amount:
+          $ref: "#/components/schemas/Money"
+        note:
+          type: string
+          maxLength: 140
+      additionalProperties: false
+    Party:
+      type: object
+      required:
+        - type
+        - display_name
+      properties:
+        type:
+          type: string
+          enum:
+            - wallet
+            - bank_account
+            - bank
+        display_name:
+          type:
+            - string
+            - "null"
+          description: "`null` for a closed account, and for a bank"
+    Transfer:
+      type: object
+      required:
+        - id
+        - amount
+        - note
+        - recipient
+        - status
+        - confirmation
+        - created_at
+        - completed_at
+      properties:
+        id:
+          type: string
+        amount:
+          $ref: "#/components/schemas/Money"
+        note:
+          type:
+            - string
+            - "null"
+        recipient:
+          $ref: "#/components/schemas/Party"
+        status:
+          type: string
+          enum:
+            - needs_confirmation
+            - processing
+            - completed
+            - returned
+            - cancelled
+          description: "`processing`: a payout, and the bank has not answered. `returned`: the bank refused, and the money is back. `cancelled`: not
+            confirmed in time, or not enough money"
+        confirmation:
+          oneOf:
+            - type: object
+              required:
+                - methods
+                - expires_at
+              properties:
+                methods:
+                  type: array
+                  items:
+                    type: string
+                    enum:
+                      - code
+                      - passkey
+                expires_at:
+                  type: string
+                  format: date-time
+            - type: "null"
+          description: Only for `needs_confirmation`
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    ConfirmationInput:
+      type: object
+      minProperties: 1
+      maxProperties: 1
+      properties:
+        code:
+          $ref: "#/components/schemas/Code"
+        passkey:
+          type: object
+          description: "`AuthenticationResponseJSON` of WebAuthn"
+      additionalProperties: false
+    Entry:
+      type: object
+      required:
+        - id
+        - transfer_id
+        - direction
+        - amount
+        - balance_after
+        - other_party
+        - note
+        - occurred_at
+      properties:
+        id:
+          type: string
+        transfer_id:
+          type:
+            - string
+            - "null"
+          description: "`null` for a deposit"
+        direction:
+          type: string
+          enum:
+            - in
+            - out
+        amount:
+          $ref: "#/components/schemas/Money"
+        balance_after:
+          $ref: "#/components/schemas/Balance"
+        other_party:
+          $ref: "#/components/schemas/Party"
+        note:
+          type:
+            - string
+            - "null"
+        occurred_at:
+          type: string
+          format: date-time
+    Deposit:
+      type: object
+      required:
+        - id
+        - bank_reference
+        - settlement_id
+        - wallet_id
+        - amount
+        - created_at
+      properties:
+        id:
+          type: string
+        bank_reference:
+          type: string
+        settlement_id:
+          type: string
+        wallet_id:
+          type: string
+        amount:
+          $ref: "#/components/schemas/Money"
+        created_at:
+          type: string
+          format: date-time
+    TrialBalance:
+      type: object
+      required:
+        - position
+        - accounts
+        - total
+      properties:
+        position:
+          type: integer
+          minimum: 0
+        accounts:
+          type: object
+          required:
+            - wallets
+            - bank
+            - payouts_in_transit
+          properties:
+            wallets:
+              type: integer
+              description: All wallets together
+            bank:
+              type: integer
+              description: The opposite side of deposits and payouts
+            payouts_in_transit:
+              type: integer
+              description: In minor units. Can be negative
+        total:
+          const: 0
+    WalletCheck:
+      type: object
+      required:
+        - wallet_id
+        - position
+        - events
+        - snapshots
+        - from_events
+        - from_snapshot
+        - from_projection
+      properties:
+        wallet_id:
+          type: string
+        position:
+          type: integer
+          minimum: 0
+        events:
+          type: integer
+          minimum: 0
+        snapshots:
+          type: integer
+          minimum: 0
+        from_events:
+          type: integer
+          description: In minor units. Can be negative
+        from_snapshot:
+          type: integer
+          description: From the newest snapshot, and the events after it
+        from_projection:
+          type: integer
+          description: In minor units. Can be negative
+    Projection:
+      type: object
+      required:
+        - name
+        - status
+        - position
+        - lag_seconds
+      properties:
+        name:
+          type: string
+          enum:
+            - balances
+            - entries
+        status:
+          type: string
+          enum:
+            - live
+            - rebuilding
+        position:
+          type: integer
+          minimum: 0
+        lag_seconds:
+          type: number
+          minimum: 0
+    Reconciliation:
+      type: object
+      required:
+        - id
+        - settlement_id
+        - status
+        - failure
+        - lines_total
+        - lines_done
+        - matched
+        - differences
+        - started_at
+        - finished_at
+      properties:
+        id:
+          type: string
+        settlement_id:
+          type: string
+        status:
+          type: string
+          enum:
+            - running
+            - done
+            - failed
+        failure:
+          type:
+            - string
+            - "null"
+          enum:
+            - file_unavailable
+            - file_incomplete
+            - file_invalid
+            - null
+        lines_total:
+          type:
+            - integer
+            - "null"
+          minimum: 0
+        lines_done:
+          type: integer
+          minimum: 0
+        matched:
+          type: integer
+          minimum: 0
+        differences:
+          type: integer
+          minimum: 0
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    Difference:
+      type: object
+      required:
+        - id
+        - kind
+        - bank_reference
+        - type
+        - ledger_amount
+        - bank_amount
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum:
+            - missing_in_ledger
+            - missing_at_bank
+            - amount_differs
+            - duplicate_at_bank
+        bank_reference:
+          type: string
+        type:
+          type: string
+          enum:
+            - deposit
+            - payout
+        ledger_amount:
+          oneOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"
+        bank_amount:
+          oneOf:
+            - $ref: "#/components/schemas/Money"
+            - type: "null"

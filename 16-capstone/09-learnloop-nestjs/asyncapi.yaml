@@ -1,0 +1,165 @@
+asyncapi: 3.0.0
+info:
+  title: LearnLoop messages
+  version: 1.0.0
+  description: >-
+    The messages between the API and the workers of capstone project 09.
+
+
+    Names and fields below are fixed, because the acceptance tests put messages of their own into RabbitMQ: broken ones, and repeated ones.
+    How you build waiting between two attempts is up to you.
+
+
+    | Part | Value |
+
+    |---|---|
+
+    | Exchange | `learnloop.video`, type `direct`, durable |
+
+    | Queues | `video.probe`, `video.transcode`, `video.thumbnails`, `video.publish`: durable quorum queues, each bound with its own name |
+
+    | Dead letters | Everything that cannot be processed ends in the queue `video.dead`. A consumer moves it from there into the list of
+    `GET /operations/dead-letters` |
+
+    | Message | Persistent, `content_type: application/json`, at most 10 KB |
+
+
+    **Rules for consumers.** A message can arrive twice, late, or after its step is done. Then it is confirmed, and nothing changes. A
+    message that is not valid goes to the dead letters at once, without another attempt. The state of a video is in PostgreSQL. A message
+    only says that somebody should look.
+servers:
+  development:
+    host: localhost:5672
+    protocol: amqp
+    description: RabbitMQ from Compose
+defaultContentType: application/json
+channels:
+  probe:
+    address: video.probe
+    title: video.probe
+    description: "Steps: `probe`. Reads length, size and codecs. Seconds."
+    messages:
+      step:
+        $ref: "#/components/messages/Step"
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: learnloop.video
+          type: direct
+          durable: true
+          vhost: /
+  transcode:
+    address: video.transcode
+    title: video.transcode
+    description: "Steps: `transcode_360`, `transcode_540`, `transcode_720`. One message for each rendition. Minutes to hours, so a worker takes
+      only one at a time."
+    messages:
+      step:
+        $ref: "#/components/messages/Step"
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: learnloop.video
+          type: direct
+          durable: true
+          vhost: /
+  thumbnails:
+    address: video.thumbnails
+    title: video.thumbnails
+    description: "Steps: `thumbnails`. The poster. Seconds."
+    messages:
+      step:
+        $ref: "#/components/messages/Step"
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: learnloop.video
+          type: direct
+          durable: true
+          vhost: /
+  publish:
+    address: video.publish
+    title: video.publish
+    description: "Steps: `publish`. Checks that everything is there, and shows the video to learners. Milliseconds."
+    messages:
+      step:
+        $ref: "#/components/messages/Step"
+    bindings:
+      amqp:
+        is: routingKey
+        exchange:
+          name: learnloop.video
+          type: direct
+          durable: true
+          vhost: /
+operations:
+  work_probe:
+    action: receive
+    channel:
+      $ref: "#/channels/probe"
+    summary: A worker takes one step from video.probe
+  work_transcode:
+    action: receive
+    channel:
+      $ref: "#/channels/transcode"
+    summary: A worker takes one step from video.transcode
+  work_thumbnails:
+    action: receive
+    channel:
+      $ref: "#/channels/thumbnails"
+    summary: A worker takes one step from video.thumbnails
+  work_publish:
+    action: receive
+    channel:
+      $ref: "#/channels/publish"
+    summary: A worker takes one step from video.publish
+components:
+  messages:
+    Step:
+      name: step
+      title: A step can begin
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/Step"
+  schemas:
+    StepName:
+      type: string
+      enum:
+        - probe
+        - transcode_360
+        - transcode_540
+        - transcode_720
+        - thumbnails
+        - publish
+    Step:
+      type: object
+      additionalProperties: false
+      required:
+        - message_id
+        - video_id
+        - step
+        - attempt
+        - request_id
+        - created_at
+      properties:
+        message_id:
+          type: string
+          minLength: 1
+          description: Also in the AMQP property `message_id`
+        video_id:
+          type: string
+        step:
+          $ref: "#/components/schemas/StepName"
+        attempt:
+          type: integer
+          minimum: 1
+          description: 1 for the first try
+        request_id:
+          type: string
+          description: Of the request that completed the upload
+        created_at:
+          type: string
+          format: date-time

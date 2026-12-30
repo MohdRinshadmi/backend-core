@@ -1,0 +1,1544 @@
+openapi: 3.1.0
+info:
+  title: DocDrop API
+  version: 1.0.0
+  summary: Families and small teams store large files and share them.
+  description: |
+    The contract for capstone project 05. Conventions shared by all projects (errors, pagination, idempotency,
+    request IDs, security headers) are described in `16-capstone/BASELINE.md`, section 2.
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below.
+    JSON bodies may have up to 64 KB. Text that contains the character U+0000 gives `422`.
+
+    **Two origins.** The API listens at `PUBLIC_BASE_URL`. Files of users are delivered only at `DOWNLOAD_BASE_URL`,
+    which has no API and no cookies. `/d/{token}` does not exist on the API origin, and the API does not exist on the
+    download origin (`404`).
+
+    **Roles.** A role is given on a folder. It is valid for everything below it. If several roles apply, the highest counts.
+
+    | Action | viewer | editor | owner |
+    |---|---|---|---|
+    | See folders and files, download, thumbnail | yes | yes | yes |
+    | Upload, create and rename folders, rename, move and delete files | | yes | yes |
+    | Move or delete a folder (`editor` on its parent as well) | | yes | yes |
+    | Give and take roles, share links | | | yes |
+
+    What the caller may not see does not exist (`404`). What they may see but not do gives `403` with the code
+    `insufficient_role`. Every user has one root folder. It cannot be renamed, moved, deleted or shared (`409`, `root_folder`).
+
+    **Names** have 1 to 255 characters. `/` and `\` are replaced by `_`. Control characters and characters that change the
+    direction of text (U+202A to U+202E, U+2066 to U+2069) give `422`. Two things in one folder may have the same name.
+
+    **Storage.** A file counts for the owner of the folder, no matter who uploads it. An open upload reserves its size.
+
+    **Order of checks.** Body size (`413`), token (`401`), tus version (`412`), input (`422`), existence (`404`), role (`403`),
+    size of the file (`413`), state (`409`, `410`).
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: auth
+    description: Accounts and access tokens
+  - name: folders
+    description: Folders and the people who may use them
+  - name: files
+    description: Finished files
+  - name: uploads
+    description: Uploads in parts, directly to the object storage
+  - name: tus
+    description: Uploads that continue after a break, through the API (tus 1.0.0)
+  - name: links
+    description: Links for people without an account
+  - name: downloads
+    description: The download origin
+security:
+  - bearer: []
+
+paths:
+  /healthz:
+    get:
+      tags: [operations]
+      operationId: getHealth
+      summary: "Liveness. No dependency checks."
+      security: []
+      responses:
+        "200":
+          description: "The process can serve requests"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /readyz:
+    get:
+      tags: [operations]
+      operationId: getReadiness
+      summary: "Readiness. Checks PostgreSQL."
+      description: |
+        Object storage and Redis are not checked. Without them, folders, lists and sharing still work.
+      security: []
+      responses:
+        "200":
+          description: "Ready for traffic"
+          content:
+            application/json:
+              schema: { type: object }
+        "503":
+          description: "`not_ready`"
+          headers:
+            Retry-After: { $ref: "#/components/headers/RetryAfter" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /version:
+    get:
+      tags: [operations]
+      operationId: getVersion
+      summary: "Version and Git commit of the running build"
+      security: []
+      responses:
+        "200":
+          description: "Build information"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Version" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: getMetrics
+      summary: "Prometheus metrics. May listen on a separate port."
+      description: |
+        Besides the RED metrics: `downloads_active` (gauge, downloads that are running now), and from prom-client's default
+        metrics `process_resident_memory_bytes` and `nodejs_eventloop_lag_p99_seconds`.
+      security: []
+      responses:
+        "200":
+          description: "Prometheus text format"
+          content:
+            text/plain:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: "Create an account with an empty root folder"
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: "Account created"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "409":
+          description: "`email_taken`. Email addresses are compared without regard to case."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: "Exchange email and password for an access token"
+      description: |
+        The token lives for one hour. There is no refresh token in this project.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: "An access token, sent with `Cache-Control: no-store`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "401":
+          description: "`invalid_credentials`. The same answer for an unknown email and for a wrong password."
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /me:
+    get:
+      tags: [auth]
+      operationId: getMe
+      summary: "The signed-in user"
+      responses:
+        "200":
+          description: "The user"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /me/storage:
+    get:
+      tags: [auth]
+      operationId: getStorage
+      summary: "How much space is used, and how much is reserved by open uploads"
+      responses:
+        "200":
+          description: "The numbers, always up to date"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Storage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /folders:
+    get:
+      tags: [folders]
+      operationId: listFolders
+      summary: "Folders directly inside a folder, newest first"
+      parameters:
+        - { $ref: "#/components/parameters/ParentIdQuery" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of folders"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FolderPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [folders]
+      operationId: createFolder
+      summary: "Create a folder"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewFolder" }
+      responses:
+        "201":
+          description: "The folder"
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Folder" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`too_deep`. A folder may lie at most 20 levels below the root folder."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /shared-folders:
+    get:
+      tags: [folders]
+      operationId: listSharedFolders
+      summary: "Folders that somebody has shared with the caller directly, newest first"
+      description: |
+        Folders below them are not listed separately.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of folders"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FolderPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /folders/{folder_id}:
+    get:
+      tags: [folders]
+      operationId: getFolder
+      summary: "A folder"
+      parameters:
+        - { $ref: "#/components/parameters/FolderId" }
+      responses:
+        "200":
+          description: "The folder"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Folder" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [folders]
+      operationId: updateFolder
+      summary: "Rename or move a folder"
+      description: |
+        Moving needs `editor` on the folder, on its parent and on the new parent. All roles that come from the old place are
+        gone at once, and those of the new place are valid at once.
+      parameters:
+        - { $ref: "#/components/parameters/FolderId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateFolder" }
+      responses:
+        "200":
+          description: "The changed folder"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Folder" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`root_folder`, `folder_cycle` (into itself or below itself), `different_owner` (into the tree of another owner), `too_deep`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [folders]
+      operationId: deleteFolder
+      summary: "Delete an empty folder"
+      parameters:
+        - { $ref: "#/components/parameters/FolderId" }
+      responses:
+        "204":
+          description: "Deleted"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`root_folder`, or `folder_not_empty`. Open uploads count as content."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /folders/{folder_id}/grants:
+    get:
+      tags: [folders]
+      operationId: listGrants
+      summary: "People with a role on exactly this folder, newest first"
+      description: |
+        Only for the owner. Inherited roles are not listed.
+      parameters:
+        - { $ref: "#/components/parameters/FolderId" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of roles"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GrantPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    put:
+      tags: [folders]
+      operationId: putGrant
+      summary: "Give a person a role on this folder, or change it"
+      parameters:
+        - { $ref: "#/components/parameters/FolderId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PutGrant" }
+      responses:
+        "200":
+          description: "The role"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Grant" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`root_folder`, or `already_owner`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422":
+          description: "`validation_failed`, or `unknown_user` if nobody has this email address"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /folders/{folder_id}/grants/{user_id}:
+    delete:
+      tags: [folders]
+      operationId: deleteGrant
+      summary: "Take a role away"
+      description: |
+        For the owner, and for the person who has the role. Valid from the next request.
+      parameters:
+        - { $ref: "#/components/parameters/FolderId" }
+        - { $ref: "#/components/parameters/UserId" }
+      responses:
+        "204":
+          description: "The role is gone"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /files:
+    get:
+      tags: [files]
+      operationId: listFiles
+      summary: "Files in a folder, newest first"
+      description: |
+        In every status. Files below other folders are not listed.
+      parameters:
+        - { $ref: "#/components/parameters/FolderIdQuery" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of files"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FilePage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /files/{file_id}:
+    get:
+      tags: [files]
+      operationId: getFile
+      summary: "A file, without its content"
+      parameters:
+        - { $ref: "#/components/parameters/FileId" }
+      responses:
+        "200":
+          description: "The file"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/File" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [files]
+      operationId: updateFile
+      summary: "Rename or move a file"
+      description: |
+        Moving needs `editor` on both folders.
+      parameters:
+        - { $ref: "#/components/parameters/FileId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateFile" }
+      responses:
+        "200":
+          description: "The changed file"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/File" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`different_owner`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [files]
+      operationId: deleteFile
+      summary: "Delete a file, its share links and its thumbnail"
+      description: |
+        The space is free at once. The object in the storage is removed a little later.
+      parameters:
+        - { $ref: "#/components/parameters/FileId" }
+      responses:
+        "204":
+          description: "Deleted"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /files/{file_id}/thumbnail:
+    get:
+      tags: [files]
+      operationId: getThumbnail
+      summary: "A small WebP picture, at most 320 pixels wide and high"
+      parameters:
+        - { $ref: "#/components/parameters/FileId" }
+      responses:
+        "200":
+          description: "The picture"
+          content:
+            image/webp:
+              schema: { type: string, contentMediaType: image/webp }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404":
+          description: "`not_found`, also if the file has no thumbnail"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /files/{file_id}/download-url:
+    post:
+      tags: [files]
+      operationId: createDownloadUrl
+      summary: "An address on the download origin that works for a few minutes"
+      description: |
+        The time counts for the start of a download. A running one is not cut off.
+      parameters:
+        - { $ref: "#/components/parameters/FileId" }
+      responses:
+        "200":
+          description: "The address, sent with `Cache-Control: no-store`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DownloadUrl" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/FileNotReady" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /files/{file_id}/share-links:
+    get:
+      tags: [links]
+      operationId: listShareLinks
+      summary: "Share links of a file, newest first"
+      parameters:
+        - { $ref: "#/components/parameters/FileId" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of links"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShareLinkPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [links]
+      operationId: createShareLink
+      summary: "Create a link for people without an account"
+      parameters:
+        - { $ref: "#/components/parameters/FileId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewShareLink" }
+      responses:
+        "201":
+          description: "The link"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShareLink" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/FileNotReady" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /share-links/{link_id}:
+    delete:
+      tags: [links]
+      operationId: revokeShareLink
+      summary: "Revoke a link. Again on a revoked link gives `204`, too."
+      parameters:
+        - { $ref: "#/components/parameters/LinkId" }
+      responses:
+        "204":
+          description: "Revoked"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /s/{token}:
+    get:
+      tags: [links]
+      operationId: showSharedFile
+      summary: "What is behind a link"
+      description: |
+        Never counts as a use, because mail scanners and chat programs open links by themselves. With `Accept: text/html`, the
+        answer is a small page without scripts and with a button that sends `POST`. Otherwise it is JSON. `Cache-Control: no-store`.
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/Token" }
+      responses:
+        "200":
+          description: The file behind the link
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SharedFile" }
+            text/html:
+              schema: { type: string }
+        "404":
+          description: "`not_found`. The link was changed, or the file is deleted."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`link_expired`, `link_used_up` or `link_revoked`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [links]
+      operationId: redeemShareLink
+      summary: "Use the link once"
+      description: |
+        Counts one use, and leads to an address on the download origin. This address can be opened again until it expires, so that a
+        broken download can continue without a second use. A body is ignored.
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/Token" }
+      responses:
+        "303":
+          description: "To the download origin, sent with `Cache-Control: no-store`"
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+        "404":
+          description: "`not_found`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`link_expired`, `link_used_up` or `link_revoked`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /uploads:
+    post:
+      tags: [uploads]
+      operationId: createUpload
+      summary: "Announce a file that is uploaded in parts"
+      description: |
+        Reserves the space. A person may have at most 20 open uploads, of both kinds together.
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewUpload" }
+      responses:
+        "201":
+          description: "The upload"
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`quota_exceeded` (of the owner of the folder), `too_many_uploads`, or `idempotency_request_in_progress`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "413":
+          description: "`file_too_large`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /uploads/{upload_id}:
+    get:
+      tags: [uploads]
+      operationId: getUpload
+      summary: "How far an upload is. Works for both kinds."
+      description: |
+        Only the person who started an upload can see it. Others get `404`. Finished, cancelled and expired uploads stay visible for a day.
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+      responses:
+        "200":
+          description: "The upload"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Upload" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [uploads]
+      operationId: cancelUpload
+      summary: "Cancel an upload and free the space"
+      description: |
+        Works for both kinds. Again on a cancelled upload gives `204`, too.
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+      responses:
+        "204":
+          description: "Cancelled"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`upload_completed`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /uploads/{upload_id}/part-urls:
+    post:
+      tags: [uploads]
+      operationId: signParts
+      summary: "Addresses for the next parts"
+      description: |
+        Each address accepts one `PUT` with exactly the size of this part, directly at the object storage. The last part is smaller.
+        Can be repeated at any time, for example if a part failed. Only for uploads with `protocol` `multipart` (`409`, `wrong_protocol`).
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PartNumbers" }
+      responses:
+        "200":
+          description: "One address for each number, in the same order"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PartUrls" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`upload_completed`, or `wrong_protocol`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`upload_expired` or `upload_cancelled`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /uploads/{upload_id}/complete:
+    post:
+      tags: [uploads]
+      operationId: completeUpload
+      summary: "All parts are there"
+      description: |
+        The service asks the storage which parts have arrived. It does not believe the client. The right to upload into the folder is
+        checked again. Repeating it returns the same file.
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+      responses:
+        "202":
+          description: "The file. It is `processing` until the worker has checked it."
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/File" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`upload_incomplete` (a part is missing or has the wrong size), or `wrong_protocol`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`upload_expired` or `upload_cancelled`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /tus:
+    options:
+      tags: [tus]
+      operationId: getTusCapabilities
+      summary: "What this tus server can do"
+      security: []
+      responses:
+        "204":
+          description: "Sent for a CORS preflight, too. Then with the CORS headers in addition."
+          headers:
+            Tus-Version: { $ref: "#/components/headers/TusVersion" }
+            Tus-Extension: { $ref: "#/components/headers/TusExtension" }
+            Tus-Max-Size: { $ref: "#/components/headers/TusMaxSize" }
+            Tus-Resumable: { $ref: "#/components/headers/TusResumable" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [tus]
+      operationId: createTusUpload
+      summary: "Announce a file that is uploaded through the API"
+      description: |
+        Same rules and same codes as `POST /uploads`. `Upload-Metadata` contains `filename` and `folder_id`, and may contain `sha256`.
+        Errors name the headers or keys: `Upload-Length`, `Upload-Metadata.filename`. A deferred length is not supported (`422`).
+      parameters:
+        - { $ref: "#/components/parameters/TusVersion" }
+        - { $ref: "#/components/parameters/UploadLength" }
+        - { $ref: "#/components/parameters/UploadMetadata" }
+      responses:
+        "201":
+          description: "Created. `Location` is `PUBLIC_BASE_URL` with `/tus/{upload_id}`."
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+            Tus-Resumable: { $ref: "#/components/headers/TusResumable" }
+            Upload-Expires: { $ref: "#/components/headers/UploadExpires" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`quota_exceeded` or `too_many_uploads`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "412":
+          description: "`unsupported_tus_version`. `Tus-Resumable` is missing or is not `1.0.0`."
+          headers:
+            Tus-Version: { $ref: "#/components/headers/TusVersion" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "413":
+          description: "`file_too_large`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /tus/{upload_id}:
+    head:
+      tags: [tus]
+      operationId: getTusOffset
+      summary: "How many bytes are stored safely"
+      description: |
+        Without a body, also for errors.
+      parameters:
+        - { $ref: "#/components/parameters/TusVersion" }
+        - { $ref: "#/components/parameters/UploadId" }
+      responses:
+        "200":
+          description: "Sent with `Cache-Control: no-store`"
+          headers:
+            Upload-Offset: { $ref: "#/components/headers/UploadOffset" }
+            Upload-Length: { $ref: "#/components/headers/UploadLength" }
+            Tus-Resumable: { $ref: "#/components/headers/TusResumable" }
+            Upload-Expires: { $ref: "#/components/headers/UploadExpires" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "410":
+          description: "`upload_expired` or `upload_cancelled`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "412":
+          description: "`unsupported_tus_version`. `Tus-Resumable` is missing or is not `1.0.0`."
+          headers:
+            Tus-Version: { $ref: "#/components/headers/TusVersion" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [tus]
+      operationId: sendTusBytes
+      summary: "Send the next bytes"
+      description: |
+        The bytes are stored while they arrive. If the connection breaks, at most one part (`UPLOAD_PART_BYTES`) has to be sent again.
+        Each stored part moves the end of the upload's time. With the last byte, the file is created, and `GET /uploads/{upload_id}`
+        shows its ID. If the right to upload is gone by then, the answer is `403` or `404`, and no file is created.
+
+        Only one request at a time can write. If no byte arrives for `UPLOAD_IDLE_SECONDS`, the service closes the connection, keeps
+        what it has, and the next request can write.
+      parameters:
+        - { $ref: "#/components/parameters/TusVersion" }
+        - { $ref: "#/components/parameters/UploadId" }
+        - { $ref: "#/components/parameters/UploadOffset" }
+      requestBody:
+        required: true
+        content:
+          application/offset+octet-stream:
+            schema: { type: string, contentMediaType: application/octet-stream }
+      responses:
+        "204":
+          description: "Stored"
+          headers:
+            Upload-Offset: { $ref: "#/components/headers/UploadOffset" }
+            Tus-Resumable: { $ref: "#/components/headers/TusResumable" }
+            Upload-Expires: { $ref: "#/components/headers/UploadExpires" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientRole" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`offset_mismatch`. Ask with `HEAD`. Nothing was changed."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`upload_expired` or `upload_cancelled`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "412":
+          description: "`unsupported_tus_version`. `Tus-Resumable` is missing or is not `1.0.0`."
+          headers:
+            Tus-Version: { $ref: "#/components/headers/TusVersion" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "413":
+          description: "`upload_too_long`. More bytes than announced."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "415":
+          description: "`unsupported_media_type`. It must be `application/offset+octet-stream`."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "423":
+          description: "`upload_locked`. Another request is writing."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [tus]
+      operationId: cancelTusUpload
+      summary: "The same as `DELETE /uploads/{upload_id}`"
+      parameters:
+        - { $ref: "#/components/parameters/TusVersion" }
+        - { $ref: "#/components/parameters/UploadId" }
+      responses:
+        "204":
+          description: "Cancelled"
+          headers:
+            Tus-Resumable: { $ref: "#/components/headers/TusResumable" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`upload_completed`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "412":
+          description: "`unsupported_tus_version`. `Tus-Resumable` is missing or is not `1.0.0`."
+          headers:
+            Tus-Version: { $ref: "#/components/headers/TusVersion" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /d/{token}:
+    servers:
+      - url: http://localhost:8081
+        description: The download origin
+    get:
+      tags: [downloads]
+      operationId: download
+      summary: "The content of a file"
+      description: |
+        Only at `DOWNLOAD_BASE_URL`. `Content-Type` is the `media_type` of the file, and text has `charset=utf-8`.
+        One range is supported. A header with several ranges, another unit or a broken range is ignored (`200`). `If-Range` is supported with the `ETag`.
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/Token" }
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/IfRange" }
+      responses:
+        "200":
+          description: "The whole file"
+          headers:
+            Accept-Ranges: { $ref: "#/components/headers/AcceptRanges" }
+            ETag: { $ref: "#/components/headers/ETag" }
+            Content-Disposition: { $ref: "#/components/headers/ContentDisposition" }
+            Cache-Control: { $ref: "#/components/headers/CacheControl" }
+            Content-Security-Policy: { $ref: "#/components/headers/DownloadCsp" }
+          content:
+            '*/*':
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "206":
+          description: "The part that was asked for"
+          headers:
+            Accept-Ranges: { $ref: "#/components/headers/AcceptRanges" }
+            ETag: { $ref: "#/components/headers/ETag" }
+            Content-Disposition: { $ref: "#/components/headers/ContentDisposition" }
+            Cache-Control: { $ref: "#/components/headers/CacheControl" }
+            Content-Security-Policy: { $ref: "#/components/headers/DownloadCsp" }
+            Content-Range: { $ref: "#/components/headers/ContentRange" }
+          content:
+            '*/*':
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "404":
+          description: "`not_found`. The address was changed, or the file is deleted."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`url_expired`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "416":
+          description: "`range_not_satisfiable`"
+          headers:
+            Content-Range: { $ref: "#/components/headers/ContentRange" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    head:
+      tags: [downloads]
+      operationId: downloadInfo
+      summary: "The same headers without the content"
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/Token" }
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/IfRange" }
+      responses:
+        "200":
+          description: "Headers of the whole file"
+          headers:
+            Accept-Ranges: { $ref: "#/components/headers/AcceptRanges" }
+            ETag: { $ref: "#/components/headers/ETag" }
+            Content-Disposition: { $ref: "#/components/headers/ContentDisposition" }
+            Cache-Control: { $ref: "#/components/headers/CacheControl" }
+            Content-Security-Policy: { $ref: "#/components/headers/DownloadCsp" }
+        "206":
+          description: "Headers of the part"
+          headers:
+            Accept-Ranges: { $ref: "#/components/headers/AcceptRanges" }
+            ETag: { $ref: "#/components/headers/ETag" }
+            Content-Disposition: { $ref: "#/components/headers/ContentDisposition" }
+            Cache-Control: { $ref: "#/components/headers/CacheControl" }
+            Content-Security-Policy: { $ref: "#/components/headers/DownloadCsp" }
+            Content-Range: { $ref: "#/components/headers/ContentRange" }
+        "404":
+          description: "`not_found`. The address was changed, or the file is deleted."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`url_expired`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "416":
+          description: "`range_not_satisfiable`"
+          headers:
+            Content-Range: { $ref: "#/components/headers/ContentRange" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: The access token from `POST /auth/login`
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      description: "`next_cursor` of the page before. Anything else gives `422` with the code `invalid_cursor`."
+      schema: { type: string }
+    ParentIdQuery:
+      name: parent_id
+      in: query
+      required: true
+      schema: { type: string }
+    FolderIdQuery:
+      name: folder_id
+      in: query
+      required: true
+      schema: { type: string }
+    FolderId: { name: folder_id, in: path, required: true, schema: { type: string } }
+    FileId: { name: file_id, in: path, required: true, schema: { type: string } }
+    UploadId: { name: upload_id, in: path, required: true, schema: { type: string } }
+    UserId: { name: user_id, in: path, required: true, schema: { type: string } }
+    LinkId: { name: link_id, in: path, required: true, schema: { type: string } }
+    Token: { name: token, in: path, required: true, description: Signed by the service. Clients do not read it., schema: { type: string } }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    TusVersion:
+      name: Tus-Resumable
+      in: header
+      required: true
+      schema: { type: string, const: "1.0.0" }
+    UploadLength:
+      name: Upload-Length
+      in: header
+      required: true
+      description: Size of the whole file in bytes
+      schema: { type: integer, minimum: 1 }
+    UploadMetadata:
+      name: Upload-Metadata
+      in: header
+      required: true
+      description: Pairs of a key and a Base64 value, divided by a space. The pairs are divided by commas.
+      schema: { type: string, examples: ["filename aG9saWRheS5tcDQ=,folder_id NDI="] }
+    UploadOffset:
+      name: Upload-Offset
+      in: header
+      required: true
+      schema: { type: integer, minimum: 0 }
+    Range:
+      name: Range
+      in: header
+      schema: { type: string, examples: ["bytes=1048576-"] }
+    IfRange:
+      name: If-Range
+      in: header
+      schema: { type: string }
+
+  headers:
+    Location:
+      description: Address of the new or next resource
+      schema: { type: string }
+    WWWAuthenticate:
+      description: "`Bearer`"
+      schema: { type: string }
+    RetryAfter:
+      description: Seconds
+      schema: { type: integer, minimum: 0 }
+    TusResumable:
+      description: In every answer to a tus request, also for errors
+      schema: { type: string, const: "1.0.0" }
+    TusVersion:
+      description: Supported versions
+      schema: { type: string, const: "1.0.0" }
+    TusExtension:
+      description: Supported extensions
+      schema: { type: string, const: "creation,expiration,termination" }
+    TusMaxSize:
+      description: "`MAX_FILE_BYTES`"
+      schema: { type: integer }
+    UploadOffset:
+      description: Bytes that are stored safely
+      schema: { type: integer }
+    UploadLength:
+      description: Size of the whole file
+      schema: { type: integer }
+    UploadExpires:
+      description: An HTTP date. Not sent for a finished upload.
+      schema: { type: string, examples: ["Fri, 05 Mar 2027 10:00:00 GMT"] }
+    AcceptRanges:
+      description: Ranges are supported
+      schema: { type: string, const: bytes }
+    ETag:
+      description: Strong. Changes if and only if the content changes, for example the SHA-256 in quotes.
+      schema: { type: string }
+    ContentRange:
+      description: "`bytes 0-99/1000`, or `bytes */1000` with `416`"
+      schema: { type: string }
+    ContentDisposition:
+      description: "`attachment` with the name. Names with other characters than ASCII also have `filename*` (RFC 6266)."
+      schema: { type: string }
+    CacheControl:
+      description: "`private, no-store`"
+      schema: { type: string }
+    DownloadCsp:
+      description: "`sandbox; default-src 'none'; frame-ancestors 'none'`"
+      schema: { type: string }
+
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. The token is missing, expired or invalid."
+      headers:
+        WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    InsufficientRole:
+      description: "`insufficient_role`. The caller can see it, but may not do this."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: "`not_found`. It does not exist, or the caller may not see it."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    FileNotReady:
+      description: "`file_not_ready`. It is still `processing`, or it was `rejected`."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Problem:
+      description: "Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413) or `unsupported_media_type` (415)"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string }
+        detail: { type: string }
+        instance: { type: string }
+        request_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [path, code, message]
+            properties:
+              path: { type: string, examples: ["part_numbers[0]"] }
+              code: { type: string }
+              message: { type: string }
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { const: ok }
+    Version:
+      type: object
+      additionalProperties: false
+      required: [version, revision]
+      properties:
+        version: { type: string }
+        revision: { type: string }
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, display_name]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 12, maxLength: 128 }
+        display_name: { type: string, minLength: 1, maxLength: 100 }
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 254 }
+        password: { type: string, maxLength: 128 }
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, token_type, expires_in]
+      properties:
+        access_token: { type: string }
+        token_type: { const: Bearer }
+        expires_in: { type: integer, description: Seconds, examples: [3600] }
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, email, display_name, root_folder_id, created_at]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        display_name: { type: string }
+        root_folder_id: { type: string }
+        created_at: { type: string, format: date-time }
+    Person:
+      type: object
+      additionalProperties: false
+      required: [id, display_name]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+    Storage:
+      type: object
+      additionalProperties: false
+      required: [quota_bytes, used_bytes, reserved_bytes]
+      properties:
+        quota_bytes: { type: integer, description: "`DEFAULT_QUOTA_BYTES` when the account was created" }
+        used_bytes: { type: integer, description: Files that are `processing` or `ready` }
+        reserved_bytes: { type: integer, description: Announced sizes of open uploads }
+    Role:
+      enum: [viewer, editor, owner]
+    Name:
+      type: string
+      minLength: 1
+      maxLength: 255
+    NewFolder:
+      type: object
+      additionalProperties: false
+      required: [name, parent_id]
+      properties:
+        name: { $ref: "#/components/schemas/Name" }
+        parent_id: { type: string }
+    UpdateFolder:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { $ref: "#/components/schemas/Name" }
+        parent_id: { type: string }
+    Folder:
+      type: object
+      additionalProperties: false
+      required: [id, name, parent_id, owner, role, created_at, updated_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        parent_id: { type: [string, "null"], description: "`null` for a root folder, and if the caller may not see the parent" }
+        owner: { $ref: "#/components/schemas/Person" }
+        role: { $ref: "#/components/schemas/Role", description: The caller's role here }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    FolderPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Folder" } }
+        next_cursor: { type: [string, "null"] }
+    PutGrant:
+      type: object
+      additionalProperties: false
+      required: [email, role]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        role: { enum: [viewer, editor] }
+    Grant:
+      type: object
+      additionalProperties: false
+      required: [user, role, created_at]
+      properties:
+        user: { $ref: "#/components/schemas/Person" }
+        role: { enum: [viewer, editor] }
+        created_at: { type: string, format: date-time }
+    GrantPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Grant" } }
+        next_cursor: { type: [string, "null"] }
+    FileStatus:
+      enum: [processing, ready, rejected]
+    RejectionCode:
+      enum: [checksum_mismatch, type_mismatch, corrupt_file, image_too_large, archive_bomb, unsafe_archive, processing_failed, null]
+      description: |
+        | Code | Meaning |
+        |---|---|
+        | `checksum_mismatch` | The content does not have the announced `sha256` |
+        | `type_mismatch` | The name ends in `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.pdf` or `.zip`, but the content is something else |
+        | `corrupt_file` | A picture or a ZIP archive that cannot be read |
+        | `image_too_large` | More than `MAX_IMAGE_PIXELS` |
+        | `archive_bomb` | More than 10,000 entries, or more than `ZIP_MAX_UNPACKED_BYTES`, or more than 10 MiB and `ZIP_MAX_RATIO` times the size of the archive, or more bytes than an entry announces |
+        | `unsafe_archive` | An entry with a name that leads out of the folder, such as `../x` or `/etc/x` |
+        | `processing_failed` | Something else, after several attempts |
+    MediaType:
+      enum: [image/jpeg, image/png, image/gif, image/webp, application/pdf, application/zip, video/mp4, text/plain, application/octet-stream, null]
+      description: |
+        Found in the content, never taken from the client. Readable text of every kind is `text/plain`, also HTML, SVG and XML.
+        Formats that are based on ZIP, such as `.docx`, are `application/zip`. Everything else is `application/octet-stream`.
+    File:
+      type: object
+      additionalProperties: false
+      required: [id, folder_id, name, size, status, rejection_code, sha256, media_type, archive, has_thumbnail, uploaded_by, created_at, updated_at]
+      properties:
+        id: { type: string }
+        folder_id: { type: string }
+        name: { type: string }
+        size: { type: integer }
+        status: { $ref: "#/components/schemas/FileStatus" }
+        rejection_code: { $ref: "#/components/schemas/RejectionCode" }
+        sha256: { type: [string, "null"], description: "Lower-case hex, calculated by the service. `null` unless `ready`." }
+        media_type: { $ref: "#/components/schemas/MediaType", description: "`null` unless `ready`" }
+        archive: { oneOf: [ { $ref: "#/components/schemas/Archive" }, { type: "null" } ], description: For ZIP archives }
+        has_thumbnail: { type: boolean, description: "`true` for pictures that are `ready`" }
+        uploaded_by: { $ref: "#/components/schemas/Person" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Archive:
+      type: object
+      additionalProperties: false
+      required: [entries, unpacked_size]
+      properties:
+        entries: { type: integer }
+        unpacked_size: { type: integer }
+    FilePage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/File" } }
+        next_cursor: { type: [string, "null"] }
+    UpdateFile:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { $ref: "#/components/schemas/Name" }
+        folder_id: { type: string }
+    DownloadUrl:
+      type: object
+      additionalProperties: false
+      required: [url, expires_at]
+      properties:
+        url: { type: string, format: uri }
+        expires_at: { type: string, format: date-time }
+    NewShareLink:
+      type: object
+      additionalProperties: false
+      properties:
+        expires_in_seconds: { type: integer, minimum: 1, maximum: 2592000, default: 604800 }
+        max_uses: { type: [integer, "null"], minimum: 1, maximum: 1000, default: null, description: "`1` is a one-time link, `null` has no limit" }
+    ShareLink:
+      type: object
+      additionalProperties: false
+      required: [id, file_id, url, max_uses, uses, created_at, expires_at, revoked_at]
+      properties:
+        id: { type: string }
+        file_id: { type: string }
+        url: { type: string, format: uri, description: "`PUBLIC_BASE_URL` with `/s/{token}`" }
+        max_uses: { type: [integer, "null"] }
+        uses: { type: integer }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        revoked_at: { type: [string, "null"], format: date-time }
+    ShareLinkPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/ShareLink" } }
+        next_cursor: { type: [string, "null"] }
+    SharedFile:
+      type: object
+      additionalProperties: false
+      required: [name, size, media_type, shared_by, expires_at, uses_left]
+      properties:
+        name: { type: string }
+        size: { type: integer }
+        media_type: { $ref: "#/components/schemas/MediaType" }
+        shared_by: { type: string, description: Display name of the owner }
+        expires_at: { type: string, format: date-time }
+        uses_left: { type: [integer, "null"] }
+    NewUpload:
+      type: object
+      additionalProperties: false
+      required: [folder_id, name, size]
+      properties:
+        folder_id: { type: string }
+        name: { $ref: "#/components/schemas/Name" }
+        size: { type: integer, minimum: 1, description: "More than `MAX_FILE_BYTES` gives `413`" }
+        sha256: { type: [string, "null"], pattern: "^[0-9a-f]{64}$" }
+    Upload:
+      type: object
+      additionalProperties: false
+      required: [id, protocol, status, folder_id, name, size, part_size, part_count, received_bytes, uploaded_parts, file_id, created_at, expires_at]
+      properties:
+        id: { type: string }
+        protocol: { enum: [multipart, tus] }
+        status: { enum: [uploading, completed, cancelled, expired] }
+        folder_id: { type: string }
+        name: { type: string }
+        size: { type: integer }
+        part_size: { type: [integer, "null"], description: "Size of every part except the last. `null` for tus." }
+        part_count: { type: [integer, "null"], description: "`null` for tus" }
+        received_bytes: { type: integer }
+        uploaded_parts:
+          type: [array, "null"]
+          description: Sorted by number, as the storage knows them. `null` for tus and when the upload is over.
+          items: { $ref: "#/components/schemas/UploadedPart" }
+        file_id: { type: [string, "null"], description: Set when the upload is completed }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, description: "`UPLOAD_TTL_SECONDS` after the last request or the last stored part" }
+    UploadedPart:
+      type: object
+      additionalProperties: false
+      required: [part_number, size]
+      properties:
+        part_number: { type: integer }
+        size: { type: integer }
+    PartNumbers:
+      type: object
+      additionalProperties: false
+      required: [part_numbers]
+      properties:
+        part_numbers: { type: array, minItems: 1, maxItems: 100, uniqueItems: true, items: { type: integer, minimum: 1, description: At most `part_count` } }
+    PartUrls:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/PartUrl" } }
+    PartUrl:
+      type: object
+      additionalProperties: false
+      required: [part_number, size, url, expires_at]
+      properties:
+        part_number: { type: integer }
+        size: { type: integer, description: Exactly this many bytes }
+        url: { type: string, format: uri }
+        expires_at: { type: string, format: date-time }

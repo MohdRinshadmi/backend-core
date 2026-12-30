@@ -1,0 +1,1169 @@
+openapi: 3.1.0
+info:
+  title: SplitEasy API
+  version: 1.0.0
+  summary: Share expenses in a group and settle up.
+  description: |
+    The contract for capstone project 03. Conventions shared by all projects (errors, pagination, idempotency,
+    request IDs, security headers) are described in `16-capstone/BASELINE.md`, section 2.
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below.
+    JSON bodies may have up to 64 KB. Text that contains the character U+0000 gives `422`.
+
+    Everything below `/groups/{group_id}` is only for current members of this group. For everybody else the group
+    does not exist (`404`).
+
+    Amounts are integers in the smallest unit of the group's currency. Numbers with a fraction and numbers in quotes
+    are refused. A positive balance means that the group owes this person money.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8000
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: auth
+    description: Accounts and access tokens
+  - name: groups
+    description: Groups, members and invitations
+  - name: expenses
+    description: Shared expenses
+  - name: ledger
+    description: Journal entries and balances
+  - name: settlements
+    description: Paying each other back
+  - name: audit
+    description: Who did what, protected against changes
+  - name: exports
+    description: The ledger as a CSV file
+  - name: webhooks
+    description: Messages from the payment provider
+security:
+  - bearer: []
+
+paths:
+  /healthz:
+    get:
+      tags: [operations]
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: { const: ok }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /readyz:
+    get:
+      tags: [operations]
+      operationId: getReadiness
+      summary: Readiness. Checks PostgreSQL and the object storage. The payment provider is not checked.
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema: { type: object }
+        "503":
+          description: "`not_ready`"
+          headers:
+            Retry-After:
+              description: Seconds
+              schema: { type: integer, minimum: 0 }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /version:
+    get:
+      tags: [operations]
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [version, revision]
+                properties:
+                  version: { type: string }
+                  revision: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: getMetrics
+      summary: Prometheus metrics. May listen on a separate port.
+      security: []
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: Create an account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Account created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "409":
+          description: "`email_taken`. Email addresses are compared without regard to case."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Exchange email and password for an access token
+      description: The token lives for one hour. There is no refresh token in this project.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: An access token, sent with `Cache-Control` `no-store`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TokenResponse" }
+        "401":
+          description: "`invalid_credentials`. The same answer for an unknown email and for a wrong password."
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /me:
+    get:
+      tags: [auth]
+      operationId: getMe
+      summary: The signed-in user
+      responses:
+        "200":
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /groups:
+    get:
+      tags: [groups]
+      operationId: listGroups
+      summary: Groups of the caller, the newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of groups
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [groups]
+      operationId: createGroup
+      summary: Create a group. The caller becomes its owner.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, currency]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                currency: { type: string, description: "An ISO 4217 code. It never changes.", examples: [EUR] }
+      responses:
+        "201":
+          description: Group created
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      tags: [groups]
+      operationId: getGroup
+      summary: A group with its current members
+      responses:
+        "200":
+          description: The group
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}/invitations:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    post:
+      tags: [groups]
+      operationId: createInvitation
+      summary: Create an invitation for one person
+      description: The token works once, within 7 days. It is shown only here, and stored only as a hash.
+      responses:
+        "201":
+          description: The invitation
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [token, expires_at]
+                properties:
+                  token: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /invitations/accept:
+    post:
+      tags: [groups]
+      operationId: acceptInvitation
+      summary: Join a group
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, maxLength: 200 }
+      responses:
+        "200":
+          description: The group that the caller belongs to now
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404":
+          description: "`invitation_not_found`. Unknown, used or expired."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: "`already_member`. The invitation stays valid."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}/members/{user_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+      - name: user_id
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [groups]
+      operationId: removeMember
+      summary: Leave the group, or remove somebody as the owner
+      responses:
+        "204": { description: No member any more. The history stays. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            One of these codes:
+            - `balance_not_settled`: the balance is not zero, or a card payment of this person is pending
+            - `owner_cannot_leave`
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /groups/{group_id}/expenses:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      tags: [expenses]
+      operationId: listExpenses
+      summary: Expenses, the newest first, including voided ones
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of expenses
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExpensePage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [expenses]
+      operationId: createExpense
+      summary: Add an expense and split it
+      description: |
+        The shares always add up to the amount. Each person first gets their exact share, rounded down. The units that
+        are left go one by one to the people with the largest cut-off fraction, and with equal fractions in the order
+        of the request. So 100 split equally among three people is 34, 33, 33.
+
+        If the payer is the only participant, nobody owes anything. The expense is saved, but gets no journal entry.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExpenseRequest" }
+      responses:
+        "201":
+          description: Expense created, with its journal entry
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Expense" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422":
+          description: |
+            One of these codes:
+            - `split_does_not_add_up`: exact amounts do not give the amount, or percentages do not give 100%
+            - `currency_mismatch`: not the currency of the group
+            - `idempotency_key_reused`
+            - `validation_failed`: with every invalid field in `errors`, also for people who are not members or appear twice
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}/expenses/{expense_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+      - $ref: "#/components/parameters/ExpenseId"
+    get:
+      tags: [expenses]
+      operationId: getExpense
+      summary: One expense
+      responses:
+        "200":
+          description: The expense
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Expense" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}/expenses/{expense_id}/void:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+      - $ref: "#/components/parameters/ExpenseId"
+    post:
+      tags: [expenses]
+      operationId: voidExpense
+      summary: Cancel an expense with an opposite journal entry
+      description: Only for the person who added it and for the owner. Nothing is deleted. To correct an expense, void it and add a new one.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: The voided expense
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Expense" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`already_voided`, `member_has_left` (one of the people involved is no longer in the group) or `idempotency_request_in_progress`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /groups/{group_id}/ledger:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      tags: [ledger]
+      operationId: listEntries
+      summary: Journal entries, the oldest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of entries. The postings of each entry add up to zero.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EntryPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}/balances:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      tags: [ledger]
+      operationId: getBalances
+      summary: Who owes and who is owed, and how to settle
+      responses:
+        "200":
+          description: Balances that add up to zero
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Balances" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /groups/{group_id}/settlements:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      tags: [settlements]
+      operationId: listSettlements
+      summary: Settlements, the newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of settlements
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SettlementPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [settlements]
+      operationId: createSettlement
+      summary: Pay a debt
+      description: |
+        `cash` only records what happened. It counts at once, and either of the two people may enter it.
+
+        `card` creates a payment at the provider. Only the person who pays may do this. The settlement stays `pending`
+        and changes no balance until the provider reports success.
+
+        If the provider does not answer, the answer is `503`. Repeat the request with the same key: it continues the
+        same settlement and can never charge twice.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Scoped to the caller and kept for 24 h. Failures are not stored.
+          schema: { type: string, minLength: 1, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SettlementRequest" }
+      responses:
+        "201":
+          description: "`succeeded` for cash. For a card usually `pending`, with a `checkout_url`."
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settlement" }
+        "400":
+          description: "`idempotency_key_required` or `malformed_json`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            One of these codes:
+            - `amount_exceeds_debt`: the payer owes less, or the other person is owed less
+            - `idempotency_request_in_progress`: the first request with this key is still running. Instead, the server may wait and replay its response
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422":
+          description: "`validation_failed`, `currency_mismatch`, `idempotency_key_reused`, or `payment_rejected` (the provider refused the payment, and the settlement has `failed`)"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "503":
+          description: "`payment_provider_unavailable`, after at most 10 s"
+          headers:
+            Retry-After: { $ref: "#/components/headers/RetryAfter" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}/settlements/{settlement_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+      - name: settlement_id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [settlements]
+      operationId: getSettlement
+      summary: One settlement
+      responses:
+        "200":
+          description: The settlement
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Settlement" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /webhooks/payments:
+    post:
+      tags: [webhooks]
+      operationId: receivePaymentEvent
+      summary: An event from the payment provider
+      description: |
+        Standard Webhooks v1. The signature covers the raw bytes of the body. Every secret in
+        `PAYMENT_WEBHOOK_SECRETS` is accepted, so that a secret can be replaced without losing events.
+
+        | Event | Effect on a settlement |
+        |---|---|
+        | `payment.succeeded` | `pending` becomes `succeeded`, and the ledger gets an entry |
+        | `payment.failed` | `pending` becomes `failed` |
+        | `payment.refunded` | `succeeded` becomes `refunded`, with an opposite entry. `pending` becomes `refunded` without any entry |
+
+        Every other combination changes nothing, for example a `payment.succeeded` that arrives after its refund.
+        Events that are repeated, unknown, or name another amount or currency are answered with `200` and change nothing.
+      security:
+        - webhookSignature: []
+      parameters:
+        - name: webhook-id
+          in: header
+          required: true
+          schema: { type: string }
+        - name: webhook-timestamp
+          in: header
+          required: true
+          description: Unix seconds, at most 5 min away from now
+          schema: { type: string }
+        - name: webhook-signature
+          in: header
+          required: true
+          description: One or more `v1,<base64>` separated by spaces
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PaymentEvent" }
+      responses:
+        "200": { description: Stored. The effect may follow a moment later. }
+        "400":
+          description: "`malformed_json`, although the signature is right"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "401":
+          description: "`invalid_signature`. Missing headers, a wrong signature or an old timestamp. The answer does not say which."
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /groups/{group_id}/audit-log:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      tags: [audit]
+      operationId: listAuditEntries
+      summary: The audit log, the oldest entry first
+      description: |
+        Every change writes one entry in the same transaction. The entries of a group form a chain:
+
+        `hash` = lower-case hex of SHA-256 over the UTF-8 bytes of `prev_hash` + a line feed (U+000A) + `record`
+
+        `prev_hash` is the `hash` of the entry before, and 64 zeros for the first one. `record` is the stored JSON
+        text, byte for byte, so that anybody can check the chain. It has these fields:
+
+        | Field | Meaning |
+        |---|---|
+        | `seq` | 1, 2, 3 … without gaps in each group |
+        | `group_id` | |
+        | `at` | RFC 3339 in UTC |
+        | `actor_id` | The user, or null for the payment provider and the system |
+        | `action` | `group.created`, `member.joined`, `member.removed`, `expense.created`, `expense.voided`, `settlement.created`, `settlement.succeeded`, `settlement.failed`, `settlement.refunded`, `export.created` |
+        | `subject_id` | The group, user, expense, settlement or export |
+        | `details` | An object with the facts of this action. No email addresses and no tokens |
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of entries
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /groups/{group_id}/exports:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+    post:
+      tags: [exports]
+      operationId: createExport
+      summary: Export the ledger as CSV
+      description: |
+        UTF-8, RFC 4180, lines end with CRLF, the oldest entry first. One line per posting:
+
+        `entry_id,created_at,type,description,user_id,display_name,amount,currency`
+
+        `amount` is a decimal number with as many places as the currency has: `-33.34` for EUR, `-3334` for JPY.
+        Texts that a spreadsheet could read as a formula (starting with `=`, `+`, `-`, `@`, tab or carriage return)
+        get a `'` in front. Settlements have an empty description.
+
+        The file contains the entries that existed when the export was requested.
+      responses:
+        "202":
+          description: Queued
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Export" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /groups/{group_id}/exports/{export_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+      - $ref: "#/components/parameters/ExportId"
+    get:
+      tags: [exports]
+      operationId: getExport
+      summary: Progress, and a fresh download link when it is ready
+      responses:
+        "200":
+          description: The export
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Export" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /downloads/exports/{export_id}:
+    parameters:
+      - $ref: "#/components/parameters/ExportId"
+      - name: expires
+        in: query
+        required: true
+        description: Unix seconds
+        schema: { type: string }
+      - name: signature
+        in: query
+        required: true
+        schema: { type: string }
+    get:
+      tags: [exports]
+      operationId: downloadExport
+      summary: The file, for everybody who has the signed link
+      security: []
+      responses:
+        "200":
+          description: The CSV file
+          headers:
+            Content-Disposition:
+              description: "`attachment` with a file name"
+              schema: { type: string }
+            Cache-Control:
+              description: "`private, no-store`"
+              schema: { type: string }
+          content:
+            text/csv:
+              schema: { type: string }
+        "403":
+          description: "`invalid_link`. Changed or expired. The answer does not say which."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: The access token from `POST /auth/login`
+    webhookSignature:
+      type: apiKey
+      in: header
+      name: webhook-signature
+      description: Standard Webhooks v1
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+    GroupId:
+      name: group_id
+      in: path
+      required: true
+      schema: { type: string }
+    ExpenseId:
+      name: expense_id
+      in: path
+      required: true
+      schema: { type: string }
+    ExportId:
+      name: export_id
+      in: path
+      required: true
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: Scoped to the caller and kept for 24 h. Only successful responses are stored.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+
+  headers:
+    Location:
+      description: Path or URL of the new resource
+      schema: { type: string }
+    IdempotentReplayed:
+      description: "`true` when this is the stored response of an earlier request with the same key"
+      schema: { type: string, const: "true" }
+    WWWAuthenticate:
+      description: For example `Bearer`, or `Webhook-Signature` for webhooks
+      schema: { type: string }
+    RetryAfter:
+      description: Seconds
+      schema: { type: integer, minimum: 0 }
+
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. The access token is missing, invalid or expired."
+      headers:
+        WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: "`forbidden`. The caller is a member, but may not do this."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: "`not_found`. It does not exist, or the caller may not know that it exists."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    InProgress:
+      description: "`idempotency_request_in_progress`. Instead, the server may wait and replay the response."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Problem:
+      description: "Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413) or `unsupported_media_type` (415)"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string }
+        detail: { type: string }
+        instance: { type: string }
+        request_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [path, code, message]
+            properties:
+              path: { type: string, examples: ["split.participants[0].user_id"] }
+              code: { type: string }
+              message: { type: string }
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, display_name]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 12, maxLength: 128 }
+        display_name: { type: string, minLength: 1, maxLength: 80 }
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 254 }
+        password: { type: string, maxLength: 128 }
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, token_type, expires_in]
+      properties:
+        access_token: { type: string }
+        token_type: { const: Bearer }
+        expires_in: { type: integer, description: Seconds, examples: [3600] }
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, email, display_name, created_at]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        display_name: { type: string }
+        created_at: { type: string, format: date-time }
+    Money:
+      type: object
+      additionalProperties: false
+      required: [amount_minor, currency]
+      properties:
+        amount_minor: { type: integer, minimum: 1, maximum: 1000000000 }
+        currency: { type: string, examples: [EUR] }
+    Group:
+      type: object
+      additionalProperties: false
+      required: [id, name, currency, members, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        currency: { type: string }
+        members:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [user_id, display_name, role]
+            properties:
+              user_id: { type: string }
+              display_name: { type: string }
+              role: { type: string, enum: [owner, member] }
+        created_at: { type: string, format: date-time }
+    ExpenseRequest:
+      type: object
+      additionalProperties: false
+      required: [description, amount, paid_by, occurred_on, split]
+      properties:
+        description: { type: string, minLength: 1, maxLength: 200 }
+        amount: { $ref: "#/components/schemas/Money" }
+        paid_by: { type: string }
+        occurred_on: { type: string, format: date }
+        split: { $ref: "#/components/schemas/Split" }
+    Split:
+      description: Between 1 and 100 members, each at most once. The payer does not have to be one of them.
+      oneOf:
+        - $ref: "#/components/schemas/EqualSplit"
+        - $ref: "#/components/schemas/ExactSplit"
+        - $ref: "#/components/schemas/PercentageSplit"
+        - $ref: "#/components/schemas/WeightSplit"
+      discriminator:
+        propertyName: type
+        mapping:
+          equal: "#/components/schemas/EqualSplit"
+          exact: "#/components/schemas/ExactSplit"
+          percentage: "#/components/schemas/PercentageSplit"
+          weights: "#/components/schemas/WeightSplit"
+    EqualSplit:
+      type: object
+      additionalProperties: false
+      required: [type, participants]
+      properties:
+        type: { const: equal }
+        participants:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [user_id]
+            properties:
+              user_id: { type: string }
+    ExactSplit:
+      type: object
+      additionalProperties: false
+      required: [type, participants]
+      properties:
+        type: { const: exact }
+        participants:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [user_id, amount_minor]
+            properties:
+              user_id: { type: string }
+              amount_minor: { type: integer, minimum: 0, maximum: 1000000000 }
+    PercentageSplit:
+      type: object
+      additionalProperties: false
+      required: [type, participants]
+      properties:
+        type: { const: percentage }
+        participants:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [user_id, basis_points]
+            properties:
+              user_id: { type: string }
+              basis_points: { type: integer, minimum: 1, maximum: 10000, description: "Hundredths of a percent. 3333 is 33.33%." }
+    WeightSplit:
+      type: object
+      additionalProperties: false
+      required: [type, participants]
+      properties:
+        type: { const: weights }
+        participants:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [user_id, weight]
+            properties:
+              user_id: { type: string }
+              weight: { type: integer, minimum: 1, maximum: 1000, description: "For example nights stayed, or people in a family" }
+    Expense:
+      type: object
+      additionalProperties: false
+      required: [id, group_id, description, amount, paid_by, occurred_on, split_type, shares, status, created_by, created_at, voided_at]
+      properties:
+        id: { type: string }
+        group_id: { type: string }
+        description: { type: string }
+        amount: { $ref: "#/components/schemas/Money" }
+        paid_by: { type: string }
+        occurred_on: { type: string, format: date }
+        split_type: { type: string, enum: [equal, exact, percentage, weights] }
+        shares:
+          type: array
+          description: In the order of the request
+          items: { $ref: "#/components/schemas/UserAmount" }
+        status: { type: string, enum: [active, voided] }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        voided_at: { type: [string, "null"], format: date-time }
+    UserAmount:
+      type: object
+      additionalProperties: false
+      required: [user_id, amount_minor]
+      properties:
+        user_id: { type: string }
+        amount_minor: { type: integer }
+    Entry:
+      type: object
+      additionalProperties: false
+      required: [id, type, source_id, created_at, postings]
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [expense, expense_void, settlement, settlement_refund] }
+        source_id: { type: string, description: The expense or settlement }
+        created_at: { type: string, format: date-time }
+        postings:
+          type: array
+          description: |
+            One per person, adding up to zero, without zeros. For an expense: what this person paid minus their own
+            share. For a settlement: plus for the payer, minus for the other person.
+          items: { $ref: "#/components/schemas/UserAmount" }
+    Balances:
+      type: object
+      additionalProperties: false
+      required: [currency, balances, suggested_transfers]
+      properties:
+        currency: { type: string }
+        balances:
+          type: array
+          description: Every current member, and former members whose balance is not zero
+          items: { $ref: "#/components/schemas/UserAmount" }
+        suggested_transfers:
+          type: array
+          description: Paying these settles everything. Always fewer transfers than people whose balance is not zero.
+          items:
+            type: object
+            additionalProperties: false
+            required: [from_user_id, to_user_id, amount_minor]
+            properties:
+              from_user_id: { type: string }
+              to_user_id: { type: string }
+              amount_minor: { type: integer, minimum: 1 }
+    SettlementRequest:
+      type: object
+      additionalProperties: false
+      required: [from_user_id, to_user_id, amount, method]
+      properties:
+        from_user_id: { type: string, description: Who pays }
+        to_user_id: { type: string, description: Another member }
+        amount: { $ref: "#/components/schemas/Money" }
+        method: { type: string, enum: [cash, card] }
+    Settlement:
+      type: object
+      additionalProperties: false
+      required: [id, group_id, from_user_id, to_user_id, amount, method, status, checkout_url, created_by, created_at, updated_at]
+      properties:
+        id: { type: string }
+        group_id: { type: string }
+        from_user_id: { type: string }
+        to_user_id: { type: string }
+        amount: { $ref: "#/components/schemas/Money" }
+        method: { type: string, enum: [cash, card] }
+        status: { type: string, enum: [pending, succeeded, failed, refunded] }
+        checkout_url: { type: [string, "null"], description: "Where the payer enters the card. Null for cash, and as long as the provider has not answered." }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    PaymentEvent:
+      type: object
+      description: Unknown fields are allowed here, because the provider may add some.
+      required: [type, timestamp, data]
+      properties:
+        type: { type: string, examples: [payment.succeeded] }
+        timestamp: { type: string, format: date-time }
+        data:
+          type: object
+          required: [payment_id, reference, amount_minor, currency]
+          properties:
+            payment_id: { type: string }
+            reference: { type: string, description: The settlement ID }
+            amount_minor: { type: integer }
+            currency: { type: string }
+    AuditEntry:
+      type: object
+      additionalProperties: false
+      required: [seq, prev_hash, hash, record]
+      properties:
+        seq: { type: integer }
+        prev_hash: { type: string, pattern: "^[0-9a-f]{64}$" }
+        hash: { type: string, pattern: "^[0-9a-f]{64}$" }
+        record: { type: string, description: JSON as text }
+    Export:
+      type: object
+      additionalProperties: false
+      required: [id, group_id, status, rows_done, rows_total, download_url, download_expires_at, created_at, finished_at]
+      properties:
+        id: { type: string }
+        group_id: { type: string }
+        status: { type: string, enum: [queued, running, ready, failed] }
+        rows_done: { type: integer, description: Never becomes smaller }
+        rows_total: { type: [integer, "null"], description: Null until it is known }
+        download_url: { type: [string, "null"], description: Only when it is ready. Valid for 15 min. }
+        download_expires_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+    GroupPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Group" } }
+        next_cursor: { type: [string, "null"] }
+    ExpensePage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Expense" } }
+        next_cursor: { type: [string, "null"] }
+    EntryPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Entry" } }
+        next_cursor: { type: [string, "null"] }
+    SettlementPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Settlement" } }
+        next_cursor: { type: [string, "null"] }
+    AuditPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } }
+        next_cursor: { type: [string, "null"] }

@@ -1,0 +1,482 @@
+asyncapi: 3.0.0
+info:
+  title: FlashCart messages
+  version: 1.0.0
+  description: >-
+    The messages between the services of capstone project 12.
+
+
+    Names and fields below are fixed, because the acceptance tests read the topics, send messages a second time, and put broken ones between
+    them.
+
+
+    **Key.** The key of every message is `order_id` as plain text. So all messages of one order are in one partition, and stay in their
+    order. Every topic has at least 6 partitions.
+
+
+    **Rules for consumers**
+
+
+    * A message can come twice, and also after days. Whoever has processed its `id` does nothing.
+
+    * Unknown fields are ignored. An unknown `type` or `schema_version` is not.
+
+    * A message that is not valid goes to the topic `flashcart.dead-letters` at once, and the next one is processed. A valid one that fails
+    because of something temporary is tried again. It does not go to the dead letters because the database has a bad minute.
+
+    * `orders` reads the dead letters into the list of `GET /operations/dead-letters`. The form of a message in this topic is up to you.
+
+
+    **Rules for producers.** A message is written into the outbox in the same transaction as the change that it belongs to.
+servers:
+  development:
+    host: localhost:19092
+    protocol: kafka
+    description: Redpanda in the kind cluster
+defaultContentType: application/json
+channels:
+  payments:
+    address: flashcart.commands.payments
+    title: flashcart.commands.payments
+    description: Orders to payments
+    messages:
+      PaymentCharge:
+        $ref: "#/components/messages/PaymentCharge"
+      PaymentRefund:
+        $ref: "#/components/messages/PaymentRefund"
+  inventory:
+    address: flashcart.commands.inventory
+    title: flashcart.commands.inventory
+    description: Orders to inventory
+    messages:
+      StockCommit:
+        $ref: "#/components/messages/StockCommit"
+      StockRelease:
+        $ref: "#/components/messages/StockRelease"
+  shipping:
+    address: flashcart.commands.shipping
+    title: flashcart.commands.shipping
+    description: Orders to shipping
+    messages:
+      ShipmentCreate:
+        $ref: "#/components/messages/ShipmentCreate"
+  replies:
+    address: flashcart.replies
+    title: flashcart.replies
+    description: All services back to orders
+    messages:
+      PaymentSucceeded:
+        $ref: "#/components/messages/PaymentSucceeded"
+      PaymentDeclined:
+        $ref: "#/components/messages/PaymentDeclined"
+      PaymentRefunded:
+        $ref: "#/components/messages/PaymentRefunded"
+      StockCommitted:
+        $ref: "#/components/messages/StockCommitted"
+      StockReleased:
+        $ref: "#/components/messages/StockReleased"
+      ShipmentCreated:
+        $ref: "#/components/messages/ShipmentCreated"
+  orders:
+    address: flashcart.orders
+    title: flashcart.orders
+    description: "What has happened, for everybody who is interested: statistics, mails, a data warehouse. FlashCart itself does not read it"
+    messages:
+      OrderConfirmed:
+        $ref: "#/components/messages/OrderConfirmed"
+      OrderCancelled:
+        $ref: "#/components/messages/OrderCancelled"
+operations:
+  read_payments:
+    action: receive
+    channel:
+      $ref: "#/channels/payments"
+    summary: Read by payments
+  read_inventory:
+    action: receive
+    channel:
+      $ref: "#/channels/inventory"
+    summary: Read by inventory
+  read_shipping:
+    action: receive
+    channel:
+      $ref: "#/channels/shipping"
+    summary: Read by shipping
+  read_replies:
+    action: receive
+    channel:
+      $ref: "#/channels/replies"
+    summary: Read by orders
+  read_orders:
+    action: receive
+    channel:
+      $ref: "#/channels/orders"
+    summary: Read by whoever wants
+components:
+  messages:
+    PaymentCharge:
+      name: payment.charge
+      title: payment.charge
+      summary: Take the money
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/PaymentCharge"
+    PaymentRefund:
+      name: payment.refund
+      title: payment.refund
+      summary: Make sure that the customer has their money. This can come when nobody knows whether it was taken
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/PaymentRefund"
+    StockCommit:
+      name: stock.commit
+      title: stock.commit
+      summary: The reserved goods are sold
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/StockCommit"
+    StockRelease:
+      name: stock.release
+      title: stock.release
+      summary: The reserved goods go back to the shelf
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/StockRelease"
+    ShipmentCreate:
+      name: shipment.create
+      title: shipment.create
+      summary: Pack it
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/ShipmentCreate"
+    PaymentSucceeded:
+      name: payment.succeeded
+      title: payment.succeeded
+      summary: The money is there
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/PaymentSucceeded"
+    PaymentDeclined:
+      name: payment.declined
+      title: payment.declined
+      summary: The provider said no. This is final
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/PaymentDeclined"
+    PaymentRefunded:
+      name: payment.refunded
+      title: payment.refunded
+      summary: The customer has their money. Also sent if it was never taken
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/PaymentRefunded"
+    StockCommitted:
+      name: stock.committed
+      title: stock.committed
+      summary: Done
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/StockCommitted"
+    StockReleased:
+      name: stock.released
+      title: stock.released
+      summary: Done
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/StockReleased"
+    ShipmentCreated:
+      name: shipment.created
+      title: shipment.created
+      summary: On its way
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/ShipmentCreated"
+    OrderConfirmed:
+      name: order.confirmed
+      title: order.confirmed
+      summary: An order is paid
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/OrderConfirmed"
+    OrderCancelled:
+      name: order.cancelled
+      title: order.cancelled
+      summary: An order will never be paid
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/OrderCancelled"
+  schemas:
+    Money:
+      type: object
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+        currency:
+          type: string
+    PaymentCharge:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: payment.charge
+            data:
+              type: object
+              required:
+                - amount
+                - payment_method
+                - give_up_at
+              properties:
+                amount:
+                  $ref: "#/components/schemas/Money"
+                payment_method:
+                  type: string
+                  minLength: 1
+                give_up_at:
+                  type: string
+                  format: date-time
+                  description: After this moment, do not start to take money
+    PaymentRefund:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: payment.refund
+            data:
+              type: object
+              required:
+                - reason
+              properties:
+                reason:
+                  type: string
+    StockCommit:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: stock.commit
+            data:
+              type: object
+              required:
+                - sale_id
+                - quantity
+              properties:
+                sale_id:
+                  type: string
+                  minLength: 1
+                quantity:
+                  type: integer
+                  minimum: 1
+    StockRelease:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: stock.release
+            data:
+              type: object
+              required:
+                - sale_id
+                - quantity
+              properties:
+                sale_id:
+                  type: string
+                  minLength: 1
+                quantity:
+                  type: integer
+                  minimum: 1
+    ShipmentCreate:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: shipment.create
+            data:
+              type: object
+              required:
+                - sale_id
+                - quantity
+                - address
+              properties:
+                sale_id:
+                  type: string
+                  minLength: 1
+                quantity:
+                  type: integer
+                  minimum: 1
+                address:
+                  type: object
+                  description: As in the order
+    PaymentSucceeded:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: payment.succeeded
+            data:
+              type: object
+              required:
+                - payment_id
+              properties:
+                payment_id:
+                  type: string
+                  minLength: 1
+    PaymentDeclined:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: payment.declined
+            data:
+              type: object
+              required:
+                - decline_code
+              properties:
+                decline_code:
+                  type: string
+    PaymentRefunded:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: payment.refunded
+            data:
+              type: object
+              required:
+                - payment_id
+              properties:
+                payment_id:
+                  type:
+                    - string
+                    - "null"
+    StockCommitted:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: stock.committed
+            data:
+              type: object
+              properties: {}
+    StockReleased:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: stock.released
+            data:
+              type: object
+              properties: {}
+    ShipmentCreated:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: shipment.created
+            data:
+              type: object
+              required:
+                - tracking_code
+              properties:
+                tracking_code:
+                  type: string
+                  minLength: 1
+    OrderConfirmed:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: order.confirmed
+            data:
+              type: object
+              required:
+                - sale_id
+                - customer_id
+                - quantity
+                - total
+              properties:
+                sale_id:
+                  type: string
+                  minLength: 1
+                customer_id:
+                  type: string
+                  minLength: 1
+                quantity:
+                  type: integer
+                  minimum: 1
+                total:
+                  $ref: "#/components/schemas/Money"
+    OrderCancelled:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          properties:
+            type:
+              const: order.cancelled
+            data:
+              type: object
+              required:
+                - sale_id
+                - customer_id
+                - quantity
+                - reason
+              properties:
+                sale_id:
+                  type: string
+                  minLength: 1
+                customer_id:
+                  type: string
+                  minLength: 1
+                quantity:
+                  type: integer
+                  minimum: 1
+                reason:
+                  type: string
+                  enum:
+                    - payment_declined
+                    - payment_timeout
+    Envelope:
+      type: object
+      required:
+        - id
+        - type
+        - schema_version
+        - order_id
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 100
+          description: The same for every repetition of this message. Consumers remember it
+        type:
+          type: string
+        schema_version:
+          const: 1
+        order_id:
+          type: string
+          minLength: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context of the work that made this message
+        data:
+          type: object

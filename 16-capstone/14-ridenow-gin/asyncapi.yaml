@@ -1,0 +1,832 @@
+asyncapi: 3.0.0
+info:
+  title: RideNow messages
+  version: 1.0.0
+  description: >-
+    The WebSocket between phones and the edge, and the events in Kafka of capstone project 14.
+
+
+    **Rules for the WebSocket**
+
+
+    * Text messages with JSON. One message has at most 4 KB, or the connection is closed with `1009`.
+
+    * A message that is not valid gets an `error`. The next one is processed.
+
+    * The server sends a ping every `HEARTBEAT_SECONDS`. Who does not answer two of them is closed.
+
+    * The connection ends with the token that has bought the ticket: `4401`. Get a new token and a new ticket.
+
+    * A driver has one connection. The newest one wins, and the old one is closed with `4409`. A rider may have five.
+
+    * Who reads too slowly is closed with `1013`. The server never keeps messages without an end.
+
+    * Before a pod stops, it closes all connections with `1001`, not all in the same moment. Clients come back after a random pause of up to
+    two seconds.
+
+    * After a new connection, nothing is sent again. Read `GET /rides/{ride_id}` first.
+
+
+    **Rules for Kafka**
+
+
+    * The key of every event is `ride_id` as plain text, so the events of one ride stay in their order. The topic has at least 6 partitions.
+
+    * An event is written into the outbox in the same transaction as the change.
+
+    * An event can come twice, and also after days.
+
+    * Unknown fields are ignored. An unknown `schema_version`, or something that is not valid, goes into the topic `ridenow.dead-letters`,
+    and the next event is processed. Its form is up to you.
+
+    * No event contains a name, a plate or a position.
+servers:
+  edge:
+    host: localhost:8080
+    protocol: ws
+    description: The gateway
+  redpanda:
+    host: localhost:19092
+    protocol: kafka
+    description: Redpanda in the kind cluster
+defaultContentType: application/json
+channels:
+  stream:
+    address: /stream
+    title: stream
+    description: One connection for one person. Open it with `?ticket=`
+    servers:
+      - $ref: "#/servers/edge"
+    messages:
+      Position:
+        $ref: "#/components/messages/Position"
+      Welcome:
+        $ref: "#/components/messages/Welcome"
+      Ack:
+        $ref: "#/components/messages/Ack"
+      Offer:
+        $ref: "#/components/messages/Offer"
+      OfferClosed:
+        $ref: "#/components/messages/OfferClosed"
+      Ride:
+        $ref: "#/components/messages/Ride"
+      DriverPosition:
+        $ref: "#/components/messages/DriverPosition"
+      Error:
+        $ref: "#/components/messages/Error"
+  trips:
+    address: ridenow.trips
+    title: ridenow.trips
+    description: What has happened to a ride
+    servers:
+      - $ref: "#/servers/redpanda"
+    messages:
+      RideRequested:
+        $ref: "#/components/messages/RideRequested"
+      RideMatched:
+        $ref: "#/components/messages/RideMatched"
+      RideDriverLeft:
+        $ref: "#/components/messages/RideDriverLeft"
+      RideDriverArrived:
+        $ref: "#/components/messages/RideDriverArrived"
+      RideStarted:
+        $ref: "#/components/messages/RideStarted"
+      RideCompleted:
+        $ref: "#/components/messages/RideCompleted"
+      RideCancelled:
+        $ref: "#/components/messages/RideCancelled"
+      RideSearchFailed:
+        $ref: "#/components/messages/RideSearchFailed"
+operations:
+  receivePosition:
+    action: receive
+    channel:
+      $ref: "#/channels/stream"
+    summary: From phones to the edge
+    messages:
+      - $ref: "#/channels/stream/messages/Position"
+  pushToPhone:
+    action: send
+    channel:
+      $ref: "#/channels/stream"
+    summary: From the edge to phones
+    messages:
+      - $ref: "#/channels/stream/messages/Welcome"
+      - $ref: "#/channels/stream/messages/Ack"
+      - $ref: "#/channels/stream/messages/Offer"
+      - $ref: "#/channels/stream/messages/OfferClosed"
+      - $ref: "#/channels/stream/messages/Ride"
+      - $ref: "#/channels/stream/messages/DriverPosition"
+      - $ref: "#/channels/stream/messages/Error"
+  publishTrips:
+    action: send
+    channel:
+      $ref: "#/channels/trips"
+    summary: Written by dispatch. Read by billing, by the edge, and by whoever wants
+    messages:
+      - $ref: "#/channels/trips/messages/RideRequested"
+      - $ref: "#/channels/trips/messages/RideMatched"
+      - $ref: "#/channels/trips/messages/RideDriverLeft"
+      - $ref: "#/channels/trips/messages/RideDriverArrived"
+      - $ref: "#/channels/trips/messages/RideStarted"
+      - $ref: "#/channels/trips/messages/RideCompleted"
+      - $ref: "#/channels/trips/messages/RideCancelled"
+      - $ref: "#/channels/trips/messages/RideSearchFailed"
+components:
+  messages:
+    Position:
+      name: position
+      title: position
+      summary: Where I am. A driver sends this every second. One that is older than the last one is ignored
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/Position"
+    Welcome:
+      name: welcome
+      title: welcome
+      summary: The first message
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/Welcome"
+    Ack:
+      name: ack
+      title: ack
+      summary: Everything up to this number is saved, or was replaced by something newer. Comes within one second, and not for each message
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/Ack"
+    Offer:
+      name: offer
+      title: offer
+      summary: Do you want this ride? Answer with `POST /offers/{offer_id}/acceptance` or `/refusal`
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/Offer"
+    OfferClosed:
+      name: offer_closed
+      title: offer_closed
+      summary: This offer is over
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/OfferClosed"
+    Ride:
+      name: ride
+      title: ride
+      summary: "The ride has changed. Goes to both people. It can come twice, or in the wrong order: look at `ride.version`"
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/Ride"
+    DriverPosition:
+      name: driver_position
+      title: driver_position
+      summary: For the rider, from `matched` until `completed`, at most once per second
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/DriverPosition"
+    Error:
+      name: error
+      title: error
+      summary: Something was wrong with a message. The connection stays open
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/Error"
+    RideRequested:
+      name: ride.requested
+      title: ride.requested
+      summary: Somebody needs a car
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideRequested"
+    RideMatched:
+      name: ride.matched
+      title: ride.matched
+      summary: A driver has accepted
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideMatched"
+    RideDriverLeft:
+      name: ride.driver_left
+      title: ride.driver_left
+      summary: The driver gave the ride back
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideDriverLeft"
+    RideDriverArrived:
+      name: ride.driver_arrived
+      title: ride.driver_arrived
+      summary: At the pickup
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideDriverArrived"
+    RideStarted:
+      name: ride.started
+      title: ride.started
+      summary: On the way
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideStarted"
+    RideCompleted:
+      name: ride.completed
+      title: ride.completed
+      summary: "`billing` writes a receipt"
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideCompleted"
+    RideCancelled:
+      name: ride.cancelled
+      title: ride.cancelled
+      summary: By the rider. `billing` writes a receipt if there is a `fee`
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideCancelled"
+    RideSearchFailed:
+      name: ride.search_failed
+      title: ride.search_failed
+      summary: Nobody was found
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/RideSearchFailed"
+  schemas:
+    Position:
+      type: object
+      required:
+        - type
+        - seq
+        - position
+        - recorded_at
+      properties:
+        type:
+          const: position
+        seq:
+          type: integer
+          minimum: 1
+          description: Counts up within one connection
+        position:
+          $ref: "#/components/schemas/Position"
+        recorded_at:
+          type: string
+          format: date-time
+          description: Not older than 30 seconds, and at most 5 seconds in the future
+    Money:
+      type: object
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 0
+        currency:
+          const: EUR
+    VehicleClass:
+      type: string
+      enum:
+        - standard
+        - large
+    Vehicle:
+      type: object
+      required:
+        - plate
+        - model
+        - class
+      properties:
+        plate:
+          type: string
+          minLength: 1
+          maxLength: 15
+        model:
+          type: string
+          minLength: 1
+          maxLength: 60
+        class:
+          $ref: "#/components/schemas/VehicleClass"
+      additionalProperties: false
+    Driver:
+      type: object
+      required:
+        - id
+        - display_name
+        - vehicle
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        vehicle:
+          $ref: "#/components/schemas/Vehicle"
+    Ride:
+      type: object
+      required:
+        - type
+        - event_id
+        - ride
+      properties:
+        type:
+          const: ride
+        event_id:
+          type: string
+        ride:
+          $ref: "#/components/schemas/Ride"
+    Offer:
+      type: object
+      required:
+        - type
+        - offer
+      properties:
+        type:
+          const: offer
+        offer:
+          $ref: "#/components/schemas/Offer"
+    Welcome:
+      type: object
+      required:
+        - type
+        - connection_id
+        - instance
+        - heartbeat_seconds
+      properties:
+        type:
+          const: welcome
+        connection_id:
+          type: string
+        instance:
+          type: string
+          description: Name of the pod
+        heartbeat_seconds:
+          type: integer
+    Ack:
+      type: object
+      required:
+        - type
+        - seq
+      properties:
+        type:
+          const: ack
+        seq:
+          type: integer
+          minimum: 1
+          description: Counts up within one connection
+    OfferClosed:
+      type: object
+      required:
+        - type
+        - offer_id
+        - reason
+      properties:
+        type:
+          const: offer_closed
+        offer_id:
+          type: string
+        reason:
+          type: string
+          enum:
+            - refused
+            - expired
+            - cancelled
+    DriverPosition:
+      type: object
+      required:
+        - type
+        - ride_id
+        - position
+        - recorded_at
+      properties:
+        type:
+          const: driver_position
+        ride_id:
+          type: string
+        position:
+          $ref: "#/components/schemas/Position"
+        recorded_at:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      required:
+        - type
+        - code
+        - seq
+        - detail
+      properties:
+        type:
+          const: error
+        code:
+          type: string
+          enum:
+            - invalid_message
+            - forbidden
+            - position_too_old
+        seq:
+          type:
+            - integer
+            - "null"
+        detail:
+          type: string
+    RideRequested:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.requested
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something
+    RideMatched:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.matched
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something
+    RideDriverLeft:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.driver_left
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something
+    RideDriverArrived:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.driver_arrived
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something
+    RideStarted:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.started
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something
+    RideCompleted:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.completed
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something
+    RideCancelled:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.cancelled
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something
+    RideSearchFailed:
+      type: object
+      required:
+        - type
+        - id
+        - schema_version
+        - ride_id
+        - ride_version
+        - occurred_at
+        - traceparent
+        - data
+      properties:
+        type:
+          const: ride.search_failed
+        id:
+          type: string
+          description: Unique for each event
+        schema_version:
+          const: 1
+        ride_id:
+          type: string
+        ride_version:
+          type: integer
+          minimum: 1
+        occurred_at:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          description: W3C trace context
+        data:
+          type: object
+          required:
+            - rider_id
+            - driver_id
+            - price
+            - fee
+          properties:
+            rider_id:
+              type: string
+            driver_id:
+              type:
+                - string
+                - "null"
+            price:
+              $ref: "#/components/schemas/Money"
+            fee:
+              oneOf:
+                - $ref: "#/components/schemas/Money"
+                - type: "null"
+              description: Only if a cancellation costs something

@@ -1,0 +1,1471 @@
+openapi: 3.1.0
+info:
+  title: ParkPulse API
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    Live parking spots from sensors, and reservations. The rules for errors, pagination and idempotency are in the
+    [baseline](../BASELINE.md).
+
+
+    **Who sends what**
+
+
+    | Caller | Credentials | May |
+
+    |---|---|---|
+
+    | Anybody | none | Search, live numbers, spots |
+
+    | Driver | `Authorization: Bearer` | Own reservations |
+
+    | Gateway | `X-Api-Key` from `createGateway` | Send readings of its own garage |
+
+    | Operator | `X-Api-Key`, whose SHA-256 is in `OPERATOR_KEY_SHA256` | Everything else |
+
+
+    A real key at the wrong door gives `403` with `not_allowed`. A wrong or deleted key gives `401`.
+
+
+    **The status of a spot.** The first line that fits counts:
+
+
+    | Status | When |
+
+    |---|---|
+
+    | `occupied` | The newest reading saw a car, and is not older than `SENSOR_SILENT_SECONDS` |
+
+    | `reserved` | A reservation holds it now |
+
+    | `unknown` | There is no reading, or the newest one is older than `SENSOR_SILENT_SECONDS` |
+
+    | `free` | Everything else |
+
+
+    "Newest" means the clock of the sensor, and not the order in which readings arrive. Only `free` spots are given to drivers.
+
+
+    **How fresh.** What a `200` or `201` has confirmed is visible on every instance within 2 seconds.
+
+
+    **A reservation** ends exactly at `expires_at`, also if no job has run. It becomes `arrived` when a reading with `occupied: true` is
+    saved while it is `held`, and the time of this reading is between `created_at` and `expires_at`.
+
+
+    **Limits.** `POST /telemetry/batches` takes 256 KB, and every other route 64 KB.
+
+
+    **Order of checks.** Body size (`413`), credentials (`401`, `403`), media type and broken JSON (`415`, `400`), input (`422`), existence
+    (`404`), state (`409`), load (`429`, `503`).
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: accounts
+    description: Drivers and access tokens
+  - name: garages
+    description: Search and live numbers
+  - name: telemetry
+    description: Gateways and their readings
+  - name: history
+    description: What happened before
+  - name: reservations
+    description: Holding a spot
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness
+      description: "`200` only if PostgreSQL answers, the schema has the version that this build needs, and the occupancy of all garages is
+        loaded. `503` from the moment of SIGTERM."
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+        "503":
+          description: "`not_ready`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - revision
+                properties:
+                  version:
+                    type: string
+                  revision:
+                    type: string
+                    pattern: ^([0-9a-f]{40}|[0-9a-f]{64})$
+                    description: The full Git commit, which the Go compiler wrote into the program
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. May listen on a separate port.
+      security: []
+      description: |-
+        Besides the metrics of the baseline, the acceptance tests read these:
+
+        | Metric | Type | Meaning |
+        |---|---|---|
+        | `http_request_duration_seconds` | histogram | With bounds at `0.05`, `0.1`, `0.25` and `0.5`, among others |
+        | `http_requests_aborted_total` | counter, `route` | The client left before the answer |
+        | `telemetry_readings_total` | counter, `result` | `stored`, `duplicate` or `rejected` |
+        | `telemetry_queue_depth`, `telemetry_queue_capacity` | gauges | Batches that wait, and the most that may wait |
+        | `telemetry_flush_rows` | histogram | Readings for each transaction |
+        | `db_pool_connections` | gauge, `state` | `in_use`, `idle` and `max` |
+        | `db_pool_wait_seconds_total` | counter | Time that requests waited for a connection |
+        | `occupancy_waiters` | gauge | Requests that wait for a change |
+
+        No label contains the ID of a garage, a spot, a gateway or a person.
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /auth/register:
+    post:
+      tags:
+        - accounts
+      operationId: register
+      summary: Create an account for a driver
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Registration"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "409":
+          description: "`email_taken`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /auth/login:
+    post:
+      tags:
+        - accounts
+      operationId: login
+      summary: Get an access token
+      description: Ten wrong passwords for one address within 15 minutes are the limit. Then `429`, on all instances.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - email
+                - password
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+              additionalProperties: false
+      responses:
+        "200":
+          description: Signed in
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - access_token
+                  - token_type
+                  - expires_in
+                properties:
+                  access_token:
+                    type: string
+                    description: JWT, valid for `ACCESS_TOKEN_TTL_SECONDS`
+                  token_type:
+                    const: Bearer
+                  expires_in:
+                    type: integer
+        "401":
+          description: "`invalid_credentials`. The same answer and about the same time for an unknown address"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`rate_limited`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /garages:
+    get:
+      tags:
+        - garages
+      operationId: searchGarages
+      summary: Garages near a point, nearest first
+      description: The distance is measured on a sphere, also across the 180th meridian. The numbers are live, so a garage can move in or out of a
+        search with `min_free` between two pages.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Latitude"
+        - $ref: "#/components/parameters/Longitude"
+        - $ref: "#/components/parameters/Radius"
+        - $ref: "#/components/parameters/MinFree"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          headers:
+            Cache-Control:
+              required: true
+              description: "`no-store`"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GarageNearby"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags:
+        - garages
+      operationId: createGarage
+      summary: Create a garage with its spots
+      description: Creates the spots, too. They begin as `unknown`, because no sensor has said anything.
+      security:
+        - operator: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GarageInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Garage"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /garages/{garage_id}:
+    parameters:
+      - $ref: "#/components/parameters/GarageId"
+    get:
+      tags:
+        - garages
+      operationId: getGarage
+      summary: One garage with its live numbers
+      security: []
+      responses:
+        "200":
+          description: The garage
+          headers:
+            Cache-Control:
+              required: true
+              description: "`no-store`"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Garage"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /garages/{garage_id}/occupancy:
+    parameters:
+      - $ref: "#/components/parameters/GarageId"
+    get:
+      tags:
+        - garages
+      operationId: getOccupancy
+      summary: Live numbers, and waiting for the next change
+      description: Without `after`, the answer comes at once. With `after`, it comes as soon as the version is another one, or after
+        `wait_seconds` with the same version. A board at the entrance uses this in a loop. The version means the same on every instance.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/After"
+        - $ref: "#/components/parameters/WaitSeconds"
+      responses:
+        "200":
+          description: The numbers
+          headers:
+            Cache-Control:
+              required: true
+              description: "`no-store`"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Occupancy"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /garages/{garage_id}/spots:
+    parameters:
+      - $ref: "#/components/parameters/GarageId"
+    get:
+      tags:
+        - garages
+      operationId: listSpots
+      summary: The spots, by level and number
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/StatusFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          headers:
+            Cache-Control:
+              required: true
+              description: "`no-store`"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Spot"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`query_timeout`: PostgreSQL did not answer within `REQUEST_TIMEOUT_MS`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /garages/{garage_id}/usage:
+    parameters:
+      - $ref: "#/components/parameters/GarageId"
+    get:
+      tags:
+        - history
+      operationId: getUsage
+      summary: How full a garage was, hour by hour
+      description: Calculated from the readings. At most 7 days. Hours without a reading are left out.
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+      responses:
+        "200":
+          description: Oldest hour first
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/UsageHour"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`query_timeout`: PostgreSQL did not answer within `REQUEST_TIMEOUT_MS`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /garages/{garage_id}/gateways:
+    parameters:
+      - $ref: "#/components/parameters/GarageId"
+    post:
+      tags:
+        - telemetry
+      operationId: createGateway
+      summary: Register the box that speaks for the sensors of a garage
+      security:
+        - operator: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+              additionalProperties: false
+      responses:
+        "201":
+          description: Created. This is the only time that you see the key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayWithKey"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /gateways/{gateway_id}:
+    parameters:
+      - $ref: "#/components/parameters/GatewayId"
+    delete:
+      tags:
+        - telemetry
+      operationId: deleteGateway
+      summary: Take the key away
+      description: Works on all instances within 5 seconds.
+      security:
+        - operator: []
+      responses:
+        "204":
+          description: Gone, now or before
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /telemetry/batches:
+    post:
+      tags:
+        - telemetry
+      operationId: sendBatch
+      summary: Send readings of one garage
+      description: >-
+        **`200` means that the readings are saved.** Not queued, not in memory: committed.
+
+
+        * A reading is known by its spot and its time. Sending a batch again is always safe.
+
+        * Readings may come late and in any order.
+
+        * A reading that can never be saved is `rejected`. The others of the batch are saved. So a gateway never repeats a batch because of
+        one broken sensor.
+
+        * A batch with the wrong *shape* is refused as a whole, with `422`.
+
+        * After `429` and `503`, nothing of the batch is saved. Wait for `Retry-After` and send it again.
+      security:
+        - gateway: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Batch"
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchResult"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`queue_full`: more batches wait than `INGEST_QUEUE_BATCHES`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: "`database_unavailable`, or `shutting_down`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /spots/{spot_id}/readings:
+    parameters:
+      - $ref: "#/components/parameters/SpotId"
+    get:
+      tags:
+        - history
+      operationId: listReadings
+      summary: Raw readings of a spot, newest first
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/From"
+        - $ref: "#/components/parameters/To"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/StoredReading"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`query_timeout`: PostgreSQL did not answer within `REQUEST_TIMEOUT_MS`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /reservations:
+    post:
+      tags:
+        - reservations
+      operationId: createReservation
+      summary: Reserve a free spot, from now on
+      description: The service chooses the spot. It is held for `HOLD_SECONDS`. If a car stands on it in this time, the driver has arrived.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - garage_id
+              properties:
+                garage_id:
+                  type: string
+              additionalProperties: false
+      responses:
+        "201":
+          description: Held
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reservation"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`already_reserved`: this driver holds another spot. Or `garage_full`: no spot is free. Checked in this order"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`query_timeout`: PostgreSQL did not answer within `REQUEST_TIMEOUT_MS`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/reservations:
+    get:
+      tags:
+        - reservations
+      operationId: listReservations
+      summary: My reservations, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Reservation"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /reservations/{reservation_id}:
+    parameters:
+      - $ref: "#/components/parameters/ReservationId"
+    get:
+      tags:
+        - reservations
+      operationId: getReservation
+      summary: One reservation
+      description: Only its driver sees it. For others, it does not exist.
+      responses:
+        "200":
+          description: The reservation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reservation"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags:
+        - reservations
+      operationId: cancelReservation
+      summary: Give the spot back
+      responses:
+        "204":
+          description: Cancelled, now or before
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`reservation_over`: the driver has arrived, or the time was up"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/partitions:
+    get:
+      tags:
+        - history
+      operationId: listPartitions
+      summary: The partitions of the readings, oldest first
+      description: For people who want to know at 23:55 whether there is a place for tomorrow.
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: All partitions
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Partition"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        4XX:
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: From `POST /auth/login`
+    gateway:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: From `POST /garages/{garage_id}/gateways`
+    operator:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `OPERATOR_KEY_SHA256`
+  headers:
+    RetryAfter:
+      description: Seconds to wait
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: "`Bearer` or `ApiKey`"
+      required: true
+      schema:
+        type: string
+  parameters:
+    GarageId:
+      name: garage_id
+      in: path
+      required: true
+      schema:
+        type: string
+    GatewayId:
+      name: gateway_id
+      in: path
+      required: true
+      schema:
+        type: string
+    SpotId:
+      name: spot_id
+      in: path
+      required: true
+      schema:
+        type: string
+    ReservationId:
+      name: reservation_id
+      in: path
+      required: true
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: "`next_cursor` of the page before"
+      schema:
+        type: string
+    Latitude:
+      name: latitude
+      in: query
+      required: true
+      schema:
+        type: number
+        minimum: -90
+        maximum: 90
+    Longitude:
+      name: longitude
+      in: query
+      required: true
+      schema:
+        type: number
+        minimum: -180
+        maximum: 180
+    Radius:
+      name: radius_m
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 20000
+        default: 1000
+    MinFree:
+      name: min_free
+      in: query
+      required: false
+      description: Only garages with at least so many free spots
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 2000
+        default: 0
+    After:
+      name: after
+      in: query
+      required: false
+      description: The `version` that you know
+      schema:
+        type: string
+        maxLength: 200
+    WaitSeconds:
+      name: wait_seconds
+      in: query
+      required: false
+      description: Only together with `after`
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 25
+        default: 25
+    StatusFilter:
+      name: status
+      in: query
+      required: false
+      schema:
+        type: string
+        enum:
+          - free
+          - occupied
+          - reserved
+          - unknown
+    From:
+      name: from
+      in: query
+      required: false
+      description: "Included. Default: 24 hours before `to`"
+      schema:
+        type: string
+        format: date-time
+    To:
+      name: to
+      in: query
+      required: false
+      description: "Not included. Default: now"
+      schema:
+        type: string
+        format: date-time
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      description: See the baseline, section 2
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. No credentials, or wrong ones"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticate"
+    Forbidden:
+      description: "`not_allowed`. A real key, but not for this"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: "`not_found`. It does not exist, or the caller may not know that it does"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`),
+        `idempotency_request_in_progress` (409), `payload_too_large` (413) or `unsupported_media_type` (415)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem details
+      required:
+        - type
+        - title
+        - status
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Stable and machine-readable
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - code
+              - message
+            properties:
+              path:
+                type: string
+                examples:
+                  - readings[3].recorded_at
+              code:
+                type: string
+              message:
+                type: string
+    Registration:
+      type: object
+      required:
+        - email
+        - password
+        - display_name
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          minLength: 12
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 100
+      additionalProperties: false
+    User:
+      type: object
+      required:
+        - id
+        - email
+        - display_name
+        - created_at
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+        display_name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    GarageInput:
+      type: object
+      required:
+        - name
+        - latitude
+        - longitude
+        - levels
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        latitude:
+          type: number
+          minimum: -90
+          maximum: 90
+        longitude:
+          type: number
+          minimum: -180
+          maximum: 180
+        levels:
+          type: array
+          items:
+            type: object
+            required:
+              - name
+              - spots
+            properties:
+              name:
+                type: string
+                minLength: 1
+                maxLength: 20
+              spots:
+                type: integer
+                minimum: 1
+                maximum: 500
+            additionalProperties: false
+          minItems: 1
+          maxItems: 20
+          description: In this order. Each name once. At most 2,000 spots together
+      additionalProperties: false
+    Garage:
+      type: object
+      required:
+        - id
+        - name
+        - latitude
+        - longitude
+        - created_at
+        - occupancy
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        latitude:
+          type: number
+        longitude:
+          type: number
+        created_at:
+          type: string
+          format: date-time
+        occupancy:
+          $ref: "#/components/schemas/Occupancy"
+    GarageNearby:
+      type: object
+      required:
+        - id
+        - name
+        - latitude
+        - longitude
+        - created_at
+        - distance_m
+        - occupancy
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        latitude:
+          type: number
+        longitude:
+          type: number
+        created_at:
+          type: string
+          format: date-time
+        distance_m:
+          type: integer
+          description: Rounded to a metre
+        occupancy:
+          $ref: "#/components/schemas/Occupancy"
+    Occupancy:
+      type: object
+      description: "`free + occupied + reserved + unknown = total`, always"
+      required:
+        - garage_id
+        - total
+        - free
+        - occupied
+        - reserved
+        - unknown
+        - version
+        - as_of
+      properties:
+        garage_id:
+          type: string
+        total:
+          type: integer
+          minimum: 0
+        free:
+          type: integer
+          minimum: 0
+        occupied:
+          type: integer
+          minimum: 0
+        reserved:
+          type: integer
+          minimum: 0
+        unknown:
+          type: integer
+          minimum: 0
+        version:
+          type: string
+          description: Opaque. Another version means that a number has changed
+        as_of:
+          type: string
+          format: date-time
+          description: The numbers are not older than this
+    Spot:
+      type: object
+      required:
+        - id
+        - garage_id
+        - level
+        - label
+        - status
+        - last_reading_at
+      properties:
+        id:
+          type: string
+        garage_id:
+          type: string
+        level:
+          type: string
+        label:
+          type: string
+          examples:
+            - P1-007
+          description: Unique in the garage
+        status:
+          type: string
+          enum:
+            - free
+            - occupied
+            - reserved
+            - unknown
+        last_reading_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: The time of the newest reading
+    GatewayWithKey:
+      type: object
+      required:
+        - id
+        - garage_id
+        - name
+        - created_at
+        - api_key
+      properties:
+        id:
+          type: string
+        garage_id:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        api_key:
+          type: string
+          description: At least 128 random bits. Only its hash is stored
+    Reading:
+      type: object
+      required:
+        - spot_id
+        - occupied
+        - recorded_at
+      properties:
+        spot_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        occupied:
+          type: boolean
+          description: Is there a car?
+        recorded_at:
+          type: string
+          format: date-time
+          description: The clock of the sensor. Milliseconds count
+      additionalProperties: false
+    Batch:
+      type: object
+      required:
+        - readings
+      properties:
+        readings:
+          type: array
+          items:
+            $ref: "#/components/schemas/Reading"
+          minItems: 1
+          maxItems: 1000
+      additionalProperties: false
+    BatchResult:
+      type: object
+      description: "`stored + duplicates + the number of rejected` is the size of the batch"
+      required:
+        - stored
+        - duplicates
+        - rejected
+      properties:
+        stored:
+          type: integer
+          minimum: 0
+        duplicates:
+          type: integer
+          minimum: 0
+          description: Spot and time are known already. The first value stays
+        rejected:
+          type: array
+          items:
+            type: object
+            required:
+              - index
+              - code
+            properties:
+              index:
+                type: integer
+                minimum: 0
+                description: Position in `readings`
+              code:
+                type: string
+                enum:
+                  - unknown_spot
+                  - too_old
+                  - in_the_future
+                description: "`unknown_spot`: not in the garage of this gateway. `too_old`: older than `READING_MAX_AGE_HOURS`. `in_the_future`: more than
+                  60 seconds ahead"
+    StoredReading:
+      type: object
+      required:
+        - spot_id
+        - occupied
+        - recorded_at
+        - received_at
+      properties:
+        spot_id:
+          type: string
+        occupied:
+          type: boolean
+        recorded_at:
+          type: string
+          format: date-time
+        received_at:
+          type: string
+          format: date-time
+    UsageHour:
+      type: object
+      required:
+        - hour
+        - readings
+        - occupied_percent
+      properties:
+        hour:
+          type: string
+          format: date-time
+          description: Beginning of the hour, in UTC
+        readings:
+          type: integer
+          minimum: 0
+        occupied_percent:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Part of the readings that saw a car, with one decimal
+    Reservation:
+      type: object
+      required:
+        - id
+        - garage_id
+        - spot
+        - status
+        - created_at
+        - expires_at
+        - ended_at
+      properties:
+        id:
+          type: string
+        garage_id:
+          type: string
+        spot:
+          type: object
+          required:
+            - id
+            - level
+            - label
+          properties:
+            id:
+              type: string
+            level:
+              type: string
+            label:
+              type: string
+        status:
+          type: string
+          enum:
+            - held
+            - arrived
+            - expired
+            - cancelled
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: "`created_at` plus `HOLD_SECONDS`"
+        ended_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: When it stopped being `held`. For `expired`, this is `expires_at`
+    Partition:
+      type: object
+      required:
+        - name
+        - from
+        - to
+        - size_bytes
+      properties:
+        name:
+          type: string
+        from:
+          type: string
+          format: date-time
+          description: Midnight in UTC, included
+        to:
+          type: string
+          format: date-time
+          description: Midnight in UTC, not included
+        size_bytes:
+          type: integer
+          minimum: 0

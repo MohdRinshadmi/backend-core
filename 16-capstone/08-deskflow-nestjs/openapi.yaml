@@ -1,0 +1,2262 @@
+openapi: 3.1.0
+info:
+  title: DeskFlow API
+  version: 1.0.0
+  summary: A help desk for many companies on one system.
+  description: |
+    The contract for capstone project 08. Conventions shared by all projects (errors, pagination, idempotency, request IDs, security
+    headers) are described in `16-capstone/BASELINE.md`, section 2. The GraphQL side is in `schema.graphql`.
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below. JSON bodies may have up to
+    64 KB, and 2 MB for ticket imports. Text that contains the character U+0000 gives `422`.
+
+    **Tenants.** A tenant is a company that uses DeskFlow. Its short name, the *slug*, is part of every path: `/t/{tenant}/…`. Nothing
+    of one tenant is ever visible to another one, not even that it exists.
+
+    **Four doors, four kinds of callers**
+
+    | Caller | Sends | Opens |
+    |---|---|---|
+    | Agent | `Authorization: Bearer <access token>` of the identity provider of *this* tenant | `/t/{tenant}/…`, except SCIM |
+    | Directory of the company | `Authorization: Bearer <service token>` with the purpose `scim` | `/t/{tenant}/scim/v2/…` only |
+    | Website or mail program of the company | `X-Api-Key: <service token>` with the purpose `intake` | Creating tickets and comments only |
+    | Back office of DeskFlow | `X-Api-Key: <back office key>` | `/tenants` only. It cannot read tickets |
+
+    **Checking the token of an agent**
+
+    | Check | Value |
+    |---|---|
+    | Tenant | From the path. An unknown tenant gives the same `401` as a wrong token |
+    | `iss` | Equal to `connection.issuer` of this tenant. Compared *before* any key is loaded |
+    | `aud` | Contains `connection.audience` of this tenant |
+    | Signature | RS256, with a key from the JWKS of this issuer. If the keys cannot be loaded: `503`, `identity_provider_unavailable` |
+    | `exp`, `nbf` | With at most 5 seconds of tolerance |
+    | `typ` in the payload | `Bearer`. An ID token has `ID` there, and is refused |
+    | `sub` | Together with tenant and issuer, it names the agent. Unknown: `403`, `not_provisioned`. Switched off: `403`, `deactivated` |
+
+    **Who may do what**
+
+    | Action | `admin` | `agent` | `viewer` | Intake |
+    |---|---|---|---|---|
+    | Read tickets, comments and agents, GraphQL, live updates | yes | yes | yes | 403 |
+    | Create tickets and comments | yes | yes | 403 | yes, comments always as the requester |
+    | Change tickets | yes | yes | 403 | 403 |
+    | Read the SLA policy | yes | yes | yes | 403 |
+    | Change the SLA policy, roles, service tokens. Import tickets | yes | 403 | 403 | 403 |
+
+    A missing right gives `403` with the code `not_allowed`. A service token at the wrong door gives `403` with `insufficient_scope`.
+    Roles come from the database, so a change is valid from the next request.
+
+    **Order of checks.** Body size (`413`), broken JSON (`400`), credentials (`401`), limit of the tenant (`429`), account (`403`),
+    role (`403`), existence (`404`), input (`422`), state (`409`).
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: tenants
+    description: The companies, for the back office
+  - name: agents
+    description: People and programs of a tenant
+  - name: scim
+    description: Accounts from the directory of the company, RFC 7643 and RFC 7644
+  - name: tickets
+    description: Tickets and comments
+  - name: imports
+    description: Many tickets at once
+  - name: sla
+    description: Promised answer times
+  - name: graphql
+    description: Reading for the web app
+  - name: live
+    description: Live updates
+security:
+  - agent: []
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        '200':
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness. Checks PostgreSQL.
+      description: Redis may be down. Then people can still read and write tickets, but live updates stop. The identity providers of
+        the tenants are not checked either, because each of them concerns only one tenant.
+      security: []
+      responses:
+        '200':
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: '`not_ready`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        '200':
+          description: Build information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Version'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. May listen on a separate port.
+      description: |
+        Besides the metrics of the baseline, the acceptance tests read these two:
+
+        * `graphql_operations_total`: GraphQL operations that were executed
+        * `graphql_sql_queries_total`: SQL statements that resolvers and DataLoaders sent, without `BEGIN`, `COMMIT`, the setting of the tenant, and the check of the token
+
+        No label contains the name of a tenant. Hundreds of tenants would make hundreds of time series out of each metric.
+      security: []
+      responses:
+        '200':
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /tenants:
+    post:
+      tags:
+        - tenants
+      operationId: createTenant
+      summary: Add a tenant with its identity provider and its first admin
+      security:
+        - backOffice: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantInput'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '409':
+          description: '`slug_taken`, or `connection_in_use` if another tenant has the same issuer *and* audience'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /tenants/{tenant}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - tenants
+      operationId: getTenant
+      summary: One tenant
+      security:
+        - backOffice: []
+      responses:
+        '200':
+          description: The tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    patch:
+      tags:
+        - tenants
+      operationId: updateTenant
+      summary: Suspend a tenant, or change its limits and connection
+      description: 'A change of `status` or `limits` is valid after 5 s at the latest, on all instances. A new `issuer` does not move
+        the old identities: the agents have to be provisioned again.'
+      security:
+        - backOffice: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantPatch'
+      responses:
+        '200':
+          description: The tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '409':
+          description: '`connection_in_use`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/me:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - agents
+      operationId: getMe
+      summary: The agent who asks
+      security:
+        - agent: []
+      responses:
+        '200':
+          description: The agent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/agents:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - agents
+      operationId: listAgents
+      summary: All agents, in the order of their creation
+      security:
+        - agent: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Agent'
+                  next_cursor:
+                    type:
+                      - string
+                      - 'null'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/agents/{agent_id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/AgentId'
+    patch:
+      tags:
+        - agents
+      operationId: updateAgent
+      summary: Change the role of an agent
+      security:
+        - agent: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - role
+              properties:
+                role:
+                  $ref: '#/components/schemas/Role'
+              additionalProperties: false
+      responses:
+        '200':
+          description: The agent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        '409':
+          description: '`last_admin`. A tenant keeps at least one active admin. Only the directory of the company (SCIM) may remove
+            the last one'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/service-tokens:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - agents
+      operationId: listServiceTokens
+      summary: All service tokens, without their secrets
+      security:
+        - agent: []
+      responses:
+        '200':
+          description: The tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ServiceToken'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags:
+        - agents
+      operationId: createServiceToken
+      summary: Create a token for a program
+      security:
+        - agent: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+                - purpose
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                purpose:
+                  type: string
+                  enum:
+                    - scim
+                    - intake
+              additionalProperties: false
+      responses:
+        '201':
+          description: Created. The only answer that contains the secret
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ServiceToken'
+                  - type: object
+                    required:
+                      - token
+                    properties:
+                      token:
+                        type: string
+                        description: At least 256 random bits. Stored only as a hash
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/service-tokens/{token_id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/TokenId'
+    delete:
+      tags:
+        - agents
+      operationId: deleteServiceToken
+      summary: Revoke a token at once
+      security:
+        - agent: []
+      responses:
+        '204':
+          description: Revoked
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/tickets:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - tickets
+      operationId: listTickets
+      summary: Tickets, newest first
+      security:
+        - agent: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/PriorityFilter'
+        - $ref: '#/components/parameters/AssigneeFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Ticket'
+                  next_cursor:
+                    type:
+                      - string
+                      - 'null'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags:
+        - tickets
+      operationId: createTicket
+      summary: Create a ticket with its first message
+      description: The message becomes the first comment, written by the requester.
+      security:
+        - agent: []
+        - intakeToken: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketInput'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/tickets/{ticket_id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags:
+        - tickets
+      operationId: getTicket
+      summary: One ticket
+      security:
+        - agent: []
+      responses:
+        '200':
+          description: The ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    patch:
+      tags:
+        - tickets
+      operationId: updateTicket
+      summary: Change status, priority, subject or assignee
+      security:
+        - agent: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketPatch'
+      responses:
+        '200':
+          description: The ticket
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/tickets/{ticket_id}/comments:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags:
+        - tickets
+      operationId: listComments
+      summary: Comments, oldest first
+      security:
+        - agent: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Comment'
+                  next_cursor:
+                    type:
+                      - string
+                      - 'null'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags:
+        - tickets
+      operationId: createComment
+      summary: Answer, or leave an internal note
+      description: A comment of the requester on a `pending` or `solved` ticket opens it again. With a service token, the author is
+        the requester, and `visibility` must be `public` or missing.
+      security:
+        - agent: []
+        - intakeToken: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommentInput'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Comment'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/tickets/{ticket_id}/print:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/TicketId'
+    get:
+      tags:
+        - tickets
+      operationId: printTicket
+      summary: The ticket as an HTML page, without internal notes
+      description: 'The page has its own policy instead of the one for JSON: `Content-Security-Policy` contains at least `default-src
+        ''none''`, `base-uri ''none''`, `form-action ''none''` and `frame-ancestors`, and never `unsafe-inline`.'
+      security:
+        - agent: []
+      responses:
+        '200':
+          description: A page that cannot run scripts or load anything from elsewhere
+          content:
+            text/html:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/ticket-imports:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    post:
+      tags:
+        - imports
+      operationId: createImport
+      summary: Import up to 1,000 tickets from another help desk
+      description: All tickets are checked first. If one is wrong, nothing is imported. The SLA clocks start when the ticket is created
+        here.
+      security:
+        - agent: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - tickets
+              properties:
+                tickets:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TicketInput'
+                  minItems: 1
+                  maxItems: 1000
+              additionalProperties: false
+      responses:
+        '202':
+          description: Accepted. The worker creates the tickets
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketImport'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        '429':
+          description: '`quota_exceeded`: more tickets would wait than `limits.queued_tickets`. Or `rate_limited`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/ticket-imports/{import_id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/ImportId'
+    get:
+      tags:
+        - imports
+      operationId: getImport
+      summary: How far an import is
+      security:
+        - agent: []
+      responses:
+        '200':
+          description: The import
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TicketImport'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/sla-policy:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - sla
+      operationId: getSlaPolicy
+      summary: Office hours and targets
+      security:
+        - agent: []
+      responses:
+        '200':
+          description: The policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlaPolicy'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    put:
+      tags:
+        - sla
+      operationId: replaceSlaPolicy
+      summary: Replace the policy
+      description: Valid for new tickets. An existing ticket keeps its dates until its status or its priority changes, and then follows
+        the new policy.
+      security:
+        - agent: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SlaPolicy'
+      responses:
+        '200':
+          description: The policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlaPolicy'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/graphql:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    post:
+      tags:
+        - graphql
+      operationId: graphql
+      summary: Read with GraphQL, see schema.graphql
+      description: Wrong credentials, rights and limits of the tenant are answered as problem details, as on every other path, and never
+        with status 200.
+      security:
+        - agent: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query
+              properties:
+                query:
+                  type: string
+                variables:
+                  type:
+                    - object
+                    - 'null'
+                operationName:
+                  type:
+                    - string
+                    - 'null'
+      responses:
+        '200':
+          description: The result. It may contain `data` and `errors`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphqlResult'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          $ref: '#/components/responses/IdentityProviderUnavailable'
+        '400':
+          description: 'Refused before it ran. `errors[0].extensions.code` is `query_too_deep`, `query_too_complex`, `GRAPHQL_PARSE_FAILED`
+            or `GRAPHQL_VALIDATION_FAILED`. Wrong arguments, such as `first: 0`, are found while it runs. They give status 200 with
+            `validation_failed` or `invalid_cursor`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphqlResult'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/ws-tickets:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    post:
+      tags:
+        - live
+      operationId: createWsTicket
+      summary: Get a ticket for one WebSocket
+      security:
+        - agent: []
+      responses:
+        '201':
+          description: Can be used once, within 30 s, on any instance
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - ticket
+                  - expires_at
+                properties:
+                  ticket:
+                    type: string
+                  expires_at:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooMany'
+        '503':
+          description: '`identity_provider_unavailable`, or `live_unavailable` while Redis is down'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /live:
+    get:
+      tags:
+        - live
+      operationId: connectLive
+      summary: Live updates
+      description: |
+        A WebSocket. Get a ticket from `POST /t/{tenant}/ws-tickets`, then connect to `/live?ticket=…`. The ticket knows the tenant and the
+        agent, so the path does not name them. All messages are JSON objects in text frames.
+
+        **From the client**
+
+        | Message | Effect |
+        |---|---|
+        | `{"type": "subscribe", "topic": "tickets"}` | Everything that happens to tickets of the tenant |
+        | `{"type": "subscribe", "topic": "ticket:<ticket_id>"}` | Comments on this ticket, and who else is looking at it |
+        | `{"type": "unsubscribe", "topic": "…"}` | Ends a subscription |
+
+        **From the server**
+
+        | Message | Topic | Other fields |
+        |---|---|---|
+        | `ready` | first message of each connection | `agent_id` |
+        | `subscribed`, `unsubscribed` | answers | `topic` |
+        | `ticket.created`, `ticket.updated` | `tickets` | `ticket` (`Ticket`) |
+        | `sla.breached` | `tickets` | `ticket_id`, `clock` (`first_response` or `resolution`), `breached_at` |
+        | `import.finished` | `tickets` | `import` (`TicketImport`). The tickets of an import send no messages of their own |
+        | `comment.created` | `ticket:<id>` | `comment` (`Comment`) |
+        | `viewers` | `ticket:<id>` | `ticket_id`, `viewers`: a list of `{id, display_name}`, each agent once, sent after each change |
+        | `error` | answers | `code`: `invalid_message`, `not_found` or `too_many_subscriptions` (over 50). The connection stays open |
+
+        **How a connection ends**
+
+        | Code | When | What the client does |
+        |---|---|---|
+        | `4401` | The ticket is wrong, used or older than 30 s. Or the connection is older than `WS_MAX_AGE_MS` | Get a new ticket |
+        | `4403` | The agent was deactivated, or the tenant suspended. Within 5 s | Stop |
+        | `1001` | The instance shuts down | Connect again after a random pause |
+        | `1009` | A message over 4 KB | Repair the client |
+        | none (the client sees `1006`) | No answer to two pings, or more than `WS_MAX_BUFFER_BYTES` waiting for this client | Connect again |
+
+        Messages are not repeated after a break. A client connects, subscribes, and *then* loads the current state.
+      security: []
+      parameters:
+        - name: ticket
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '101':
+          description: The connection is a WebSocket now
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /t/{tenant}/scim/v2/ServiceProviderConfig:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - scim
+      operationId: getScimConfig
+      summary: What this server can do
+      security:
+        - scimToken: []
+      responses:
+        '200':
+          description: '`patch` and `filter` are supported, `bulk`, `sort`, `etag` and `changePassword` are not'
+          content:
+            application/scim+json:
+              schema:
+                type: object
+        4XX:
+          $ref: '#/components/responses/ScimProblem'
+  /t/{tenant}/scim/v2/Users:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+    get:
+      tags:
+        - scim
+      operationId: listScimUsers
+      summary: Find users
+      description: Sorted by creation. `count` over 200 is treated as 200, and `count=0` returns only `totalResults`.
+      security:
+        - scimToken: []
+      parameters:
+        - name: filter
+          in: query
+          description: '`userName eq "…"` or `externalId eq "…"`. Names of attributes and operators ignore case, and so does the value
+            of `userName`. Everything else gives `400`, `invalidFilter`'
+          schema:
+            type: string
+        - name: startIndex
+          in: query
+          description: Starts with 1, not 0
+          schema:
+            type: integer
+            default: 1
+        - name: count
+          in: query
+          schema:
+            type: integer
+            default: 100
+      responses:
+        '200':
+          description: One page
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimList'
+        4XX:
+          $ref: '#/components/responses/ScimProblem'
+    post:
+      tags:
+        - scim
+      operationId: createScimUser
+      summary: Create an agent
+      description: If a deleted agent had this `externalId`, the same agent comes back, with all their comments.
+      security:
+        - scimToken: []
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/ScimUserInput'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimUser'
+        '409':
+          description: '`uniqueness`: an active or inactive user has this `userName` or `externalId`'
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimError'
+        4XX:
+          $ref: '#/components/responses/ScimProblem'
+  /t/{tenant}/scim/v2/Users/{user_id}:
+    parameters:
+      - $ref: '#/components/parameters/Tenant'
+      - $ref: '#/components/parameters/ScimUserId'
+    get:
+      tags:
+        - scim
+      operationId: getScimUser
+      summary: One user
+      security:
+        - scimToken: []
+      responses:
+        '200':
+          description: The user
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimUser'
+        4XX:
+          $ref: '#/components/responses/ScimProblem'
+    put:
+      tags:
+        - scim
+      operationId: replaceScimUser
+      summary: Replace a user
+      security:
+        - scimToken: []
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/ScimUserInput'
+      responses:
+        '200':
+          description: The user
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimUser'
+        '409':
+          description: '`uniqueness`'
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimError'
+        4XX:
+          $ref: '#/components/responses/ScimProblem'
+    patch:
+      tags:
+        - scim
+      operationId: patchScimUser
+      summary: Change some attributes
+      description: |
+        Directories speak different dialects. All of these switch an agent off:
+
+        ```json
+        {"op": "replace", "path": "active", "value": false}
+        {"op": "replace", "value": {"active": false}}
+        {"op": "Replace", "path": "active", "value": "False"}
+        ```
+
+        Supported are `add`, `replace` and `remove` for `active`, `displayName`, `userName`, `externalId`, `emails` and `roles`. Operations
+        on attributes that DeskFlow does not store are ignored. All operations of a request succeed together, or none.
+      security:
+        - scimToken: []
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/ScimPatch'
+      responses:
+        '200':
+          description: The user
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimUser'
+        '409':
+          description: '`uniqueness`'
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/ScimError'
+        4XX:
+          $ref: '#/components/responses/ScimProblem'
+    delete:
+      tags:
+        - scim
+      operationId: deleteScimUser
+      summary: Remove an agent
+      security:
+        - scimToken: []
+      responses:
+        '204':
+          description: Removed. Their comments stay
+        4XX:
+          $ref: '#/components/responses/ScimProblem'
+components:
+  securitySchemes:
+    agent:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token of the identity provider of the tenant
+    scimToken:
+      type: http
+      scheme: bearer
+      description: Service token with the purpose `scim`. Directories can only send it this way
+    intakeToken:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: Service token with the purpose `intake`
+    backOffice:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `BACK_OFFICE_KEY_SHA256`
+  headers:
+    RetryAfter:
+      description: Seconds to wait
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: '`Bearer`'
+      required: true
+      schema:
+        type: string
+  parameters:
+    Tenant:
+      name: tenant
+      in: path
+      required: true
+      description: Slug of the tenant
+      schema:
+        $ref: '#/components/schemas/Slug'
+    AgentId:
+      name: agent_id
+      in: path
+      required: true
+      description: ID of an agent
+      schema:
+        type: string
+    TicketId:
+      name: ticket_id
+      in: path
+      required: true
+      description: ID of a ticket, not its number
+      schema:
+        type: string
+    TokenId:
+      name: token_id
+      in: path
+      required: true
+      description: ID of a service token
+      schema:
+        type: string
+    ImportId:
+      name: import_id
+      in: path
+      required: true
+      description: ID of an import
+      schema:
+        type: string
+    ScimUserId:
+      name: user_id
+      in: path
+      required: true
+      description: '`id` of the user, which is the ID of the agent'
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Entries per page
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: '`next_cursor` of the page before'
+      schema:
+        type: string
+    StatusFilter:
+      name: status
+      in: query
+      required: false
+      description: Only this status
+      schema:
+        $ref: '#/components/schemas/TicketStatus'
+    PriorityFilter:
+      name: priority
+      in: query
+      required: false
+      description: Only this priority
+      schema:
+        $ref: '#/components/schemas/Priority'
+    AssigneeFilter:
+      name: assignee_id
+      in: query
+      required: false
+      description: Only tickets of this agent. An unknown ID gives an empty list
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Makes repeating this request safe, see the baseline. While the first request is still running, the second one gets
+        `409` with `idempotency_request_in_progress`
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+  responses:
+    Unauthenticated:
+      description: '`unauthenticated`. No credentials, or wrong ones. The answer does not say which check failed, and not whether the
+        tenant exists.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+    Forbidden:
+      description: '`not_allowed`, `insufficient_scope`, `not_provisioned`, `deactivated` or `tenant_suspended`'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: '`not_found`. It does not exist, or it belongs to another tenant.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationFailed:
+      description: '`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    TooMany:
+      description: '`rate_limited`. The tenant has used up its share.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+    IdentityProviderUnavailable:
+      description: '`identity_provider_unavailable`. The keys of the issuer of this tenant cannot be loaded.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large`
+        (413) or `unsupported_media_type` (415)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ScimProblem:
+      description: Errors in the format of SCIM, also for `401`, `403`, `404` and `429`. Their headers are the same as everywhere
+      content:
+        application/scim+json:
+          schema:
+            $ref: '#/components/schemas/ScimError'
+  schemas:
+    Health:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          const: ok
+    Version:
+      type: object
+      required:
+        - version
+        - revision
+      properties:
+        version:
+          type: string
+        revision:
+          type: string
+          description: Git commit
+    Problem:
+      type: object
+      description: RFC 9457 problem details
+      required:
+        - type
+        - title
+        - status
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Stable and machine-readable
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - code
+              - message
+            properties:
+              path:
+                type: string
+                examples:
+                  - tickets[3].subject
+              code:
+                type: string
+              message:
+                type: string
+    Slug:
+      type: string
+      pattern: ^[a-z][a-z0-9-]{1,38}[a-z0-9]$
+      description: Small letters, digits and hyphens
+    TimeZone:
+      type: string
+      examples:
+        - Europe/Berlin
+      description: IANA name
+    Role:
+      type: string
+      enum:
+        - admin
+        - agent
+        - viewer
+    Connection:
+      type: object
+      description: The identity provider of the tenant. Two tenants may share an issuer, for example two companies of one group. Then
+        the audience tells them apart.
+      required:
+        - issuer
+        - audience
+        - just_in_time
+      properties:
+        issuer:
+          type: string
+          format: uri
+          maxLength: 500
+          description: Exactly the `iss` of the tokens. `https`, unless `OIDC_ALLOW_HTTP` is `true`
+        audience:
+          type: string
+          minLength: 1
+          maxLength: 200
+        just_in_time:
+          type: boolean
+          description: '`true`: an unknown person becomes a `viewer` with the first request. `false`: only SCIM creates agents'
+      additionalProperties: false
+    Limits:
+      type: object
+      description: Stored from milestone M1 on, and enforced from M8 on
+      required:
+        - requests_per_second
+        - burst
+        - queued_tickets
+      properties:
+        requests_per_second:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 50
+        burst:
+          type: integer
+          minimum: 1
+          maximum: 20000
+          default: 100
+          description: Requests that may come at once
+        queued_tickets:
+          type: integer
+          minimum: 0
+          maximum: 100000
+          default: 20000
+          description: Tickets of imports that may wait
+      additionalProperties: false
+    TenantInput:
+      type: object
+      required:
+        - slug
+        - name
+        - time_zone
+        - connection
+        - first_admin
+      properties:
+        slug:
+          $ref: '#/components/schemas/Slug'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        time_zone:
+          $ref: '#/components/schemas/TimeZone'
+        connection:
+          $ref: '#/components/schemas/Connection'
+        first_admin:
+          type: object
+          required:
+            - subject
+            - email
+            - display_name
+          properties:
+            subject:
+              type: string
+              minLength: 1
+              maxLength: 255
+              description: '`sub` at the identity provider'
+            email:
+              type: string
+              format: email
+            display_name:
+              type: string
+              minLength: 1
+              maxLength: 200
+          additionalProperties: false
+        limits:
+          $ref: '#/components/schemas/Limits'
+          description: Default values if missing
+      additionalProperties: false
+    TenantPatch:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        status:
+          type: string
+          enum:
+            - active
+            - suspended
+        connection:
+          $ref: '#/components/schemas/Connection'
+        limits:
+          $ref: '#/components/schemas/Limits'
+      additionalProperties: false
+      minProperties: 1
+    Tenant:
+      type: object
+      required:
+        - slug
+        - name
+        - status
+        - time_zone
+        - connection
+        - limits
+        - created_at
+      properties:
+        slug:
+          $ref: '#/components/schemas/Slug'
+        name:
+          type: string
+        status:
+          type: string
+          enum:
+            - active
+            - suspended
+          description: All paths of a suspended tenant give `403`, `tenant_suspended`
+        time_zone:
+          $ref: '#/components/schemas/TimeZone'
+        connection:
+          $ref: '#/components/schemas/Connection'
+        limits:
+          $ref: '#/components/schemas/Limits'
+        created_at:
+          type: string
+          format: date-time
+    Agent:
+      type: object
+      required:
+        - id
+        - display_name
+        - email
+        - role
+        - active
+        - created_at
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        email:
+          type: string
+        role:
+          $ref: '#/components/schemas/Role'
+        active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+    AgentRef:
+      type: object
+      required:
+        - id
+        - display_name
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+    ServiceToken:
+      type: object
+      required:
+        - id
+        - name
+        - purpose
+        - created_at
+        - last_used_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        purpose:
+          type: string
+          enum:
+            - scim
+            - intake
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: May be up to a minute old
+    Requester:
+      type: object
+      required:
+        - name
+        - email
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Plain text
+        email:
+          type: string
+          format: email
+          maxLength: 254
+      additionalProperties: false
+    Priority:
+      type: string
+      enum:
+        - low
+        - normal
+        - high
+        - urgent
+    TicketStatus:
+      type: string
+      enum:
+        - open
+        - pending
+        - solved
+      description: '`pending`: waits for the requester'
+    Html:
+      type: string
+      minLength: 1
+      maxLength: 20000
+      description: HTML. Allowed are `p`, `br`, `b`, `strong`, `i`, `em`, `u`, `ul`, `ol`, `li`, `blockquote`, `code`, `pre`, and `a`
+        with `href` to `https:` or `mailto:`. Everything else is removed, not refused. Links get `rel="noopener noreferrer nofollow"`.
+        If no text is left, the answer is `422`
+    TicketInput:
+      type: object
+      required:
+        - subject
+        - body_html
+        - requester
+      properties:
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Plain text
+        body_html:
+          $ref: '#/components/schemas/Html'
+        requester:
+          $ref: '#/components/schemas/Requester'
+        priority:
+          $ref: '#/components/schemas/Priority'
+          default: normal
+        assignee_id:
+          type:
+            - string
+            - 'null'
+          description: An active agent of this tenant. Every other ID gives the same `422`
+      additionalProperties: false
+    TicketPatch:
+      type: object
+      properties:
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        assignee_id:
+          type:
+            - string
+            - 'null'
+      additionalProperties: false
+      minProperties: 1
+    Ticket:
+      type: object
+      required:
+        - id
+        - number
+        - subject
+        - status
+        - priority
+        - requester
+        - assignee
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        number:
+          type: integer
+          description: Counts from 1 in each tenant. Unique, but gaps are possible
+        subject:
+          type: string
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        priority:
+          $ref: '#/components/schemas/Priority'
+        requester:
+          $ref: '#/components/schemas/Requester'
+        assignee:
+          oneOf:
+            - $ref: '#/components/schemas/AgentRef'
+            - type: 'null'
+        sla:
+          $ref: '#/components/schemas/Sla'
+          description: From milestone M7 on
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CommentInput:
+      type: object
+      required:
+        - body_html
+      properties:
+        body_html:
+          $ref: '#/components/schemas/Html'
+        visibility:
+          type: string
+          enum:
+            - public
+            - internal
+          description: Internal notes are only for agents
+          default: public
+      additionalProperties: false
+    Comment:
+      type: object
+      required:
+        - id
+        - ticket_id
+        - author
+        - visibility
+        - body_html
+        - created_at
+      properties:
+        id:
+          type: string
+        ticket_id:
+          type: string
+        author:
+          oneOf:
+            - $ref: '#/components/schemas/AgentRef'
+            - type: 'null'
+          description: '`null` if the requester wrote it'
+        visibility:
+          type: string
+          enum:
+            - public
+            - internal
+        body_html:
+          type: string
+          description: Cleaned
+        created_at:
+          type: string
+          format: date-time
+    TicketImport:
+      type: object
+      required:
+        - id
+        - status
+        - total
+        - created
+        - created_at
+        - finished_at
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum:
+            - running
+            - finished
+        total:
+          type: integer
+        created:
+          type: integer
+          description: Tickets that exist by now
+        created_at:
+          type: string
+          format: date-time
+        finished_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+    SlaTarget:
+      type: object
+      description: Seconds inside the office hours
+      required:
+        - first_response_seconds
+        - resolution_seconds
+      properties:
+        first_response_seconds:
+          type: integer
+          minimum: 1
+          maximum: 31536000
+        resolution_seconds:
+          type: integer
+          minimum: 1
+          maximum: 31536000
+      additionalProperties: false
+    SlaPolicy:
+      type: object
+      description: A new tenant starts with Monday to Friday, 09:00 to 17:00, in its own time zone. The targets for the first response
+        are 8 h, 4 h, 2 h and 1 h from `low` to `urgent`, and for the resolution 80 h, 40 h, 16 h and 8 h.
+      required:
+        - time_zone
+        - business_hours
+        - holidays
+        - targets
+      properties:
+        time_zone:
+          $ref: '#/components/schemas/TimeZone'
+        business_hours:
+          type: array
+          items:
+            type: object
+            required:
+              - day
+              - from
+              - to
+            properties:
+              day:
+                type: string
+                enum:
+                  - monday
+                  - tuesday
+                  - wednesday
+                  - thursday
+                  - friday
+                  - saturday
+                  - sunday
+              from:
+                type: string
+                pattern: ^([01][0-9]|2[0-3]):[0-5][0-9]$
+                description: Local time
+              to:
+                type: string
+                pattern: ^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$
+                description: Local time, later than `from`. `24:00` is the end of the day
+            additionalProperties: false
+          minItems: 1
+          maxItems: 50
+          description: A day may have several entries, but they must not overlap
+        holidays:
+          type: array
+          items:
+            type: string
+            format: date
+          maxItems: 366
+          description: Whole days without office hours, in this time zone
+        targets:
+          type: object
+          required:
+            - low
+            - normal
+            - high
+            - urgent
+          properties:
+            low:
+              $ref: '#/components/schemas/SlaTarget'
+            normal:
+              $ref: '#/components/schemas/SlaTarget'
+            high:
+              $ref: '#/components/schemas/SlaTarget'
+            urgent:
+              $ref: '#/components/schemas/SlaTarget'
+          additionalProperties: false
+      additionalProperties: false
+    Sla:
+      type: object
+      required:
+        - first_response
+        - resolution
+      properties:
+        first_response:
+          $ref: '#/components/schemas/SlaClock'
+        resolution:
+          $ref: '#/components/schemas/SlaClock'
+    SlaClock:
+      type: object
+      description: |
+        Two clocks for each ticket. Both count only the office hours of the policy.
+
+        * `first_response` runs from the creation to the first public comment of an agent, or until the ticket is solved.
+        * `resolution` runs only while the ticket is `open`. `pending` pauses it. `solved` completes it, and opening the ticket again lets it
+          go on with the time that was left.
+        * A new priority sets the target of this priority. The time that was already used stays used.
+      required:
+        - target_seconds
+        - due_at
+        - state
+        - completed_at
+        - breached_at
+      properties:
+        target_seconds:
+          type: integer
+        due_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: '`null` while paused'
+        state:
+          type: string
+          enum:
+            - running
+            - paused
+            - met
+            - breached
+        completed_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        breached_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When DeskFlow noticed it. Stays for ever, also if the target is reached later
+    GraphqlResult:
+      type: object
+      properties:
+        data:
+          type:
+            - object
+            - 'null'
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - message
+              - extensions
+            properties:
+              message:
+                type: string
+              path:
+                type: array
+                items:
+                  type:
+                    - string
+                    - integer
+              extensions:
+                type: object
+                required:
+                  - code
+                properties:
+                  code:
+                    type: string
+    ScimUserInput:
+      type: object
+      description: Unknown attributes are ignored. `active` is `true` if it is missing, and the role is `viewer`. `displayName` falls
+        back to `name.formatted`, then `userName`. The email is the primary one of `emails`, or `userName`.
+      required:
+        - schemas
+        - externalId
+        - userName
+      properties:
+        schemas:
+          type: array
+          items:
+            type: string
+          description: Contains `urn:ietf:params:scim:schemas:core:2.0:User`
+        externalId:
+          type: string
+          description: Must be the `sub` of the person at the identity provider. This connects the account with the login
+        userName:
+          type: string
+          description: Unique in the tenant, without regard to case
+        displayName:
+          type: string
+        name:
+          type: object
+          properties:
+            formatted:
+              type: string
+            givenName:
+              type: string
+            familyName:
+              type: string
+        emails:
+          type: array
+          items:
+            type: object
+            required:
+              - value
+            properties:
+              value:
+                type: string
+              primary:
+                type: boolean
+              type:
+                type: string
+        active:
+          type: boolean
+        roles:
+          type: array
+          items:
+            type: object
+            required:
+              - value
+            properties:
+              value:
+                $ref: '#/components/schemas/Role'
+              primary:
+                type: boolean
+          description: The first one counts
+    ScimUser:
+      type: object
+      required:
+        - schemas
+        - externalId
+        - userName
+        - displayName
+        - emails
+        - active
+        - roles
+        - id
+        - meta
+      properties:
+        schemas:
+          type: array
+          items:
+            type: string
+          description: Contains `urn:ietf:params:scim:schemas:core:2.0:User`
+        externalId:
+          type: string
+          description: Must be the `sub` of the person at the identity provider. This connects the account with the login
+        userName:
+          type: string
+          description: Unique in the tenant, without regard to case
+        displayName:
+          type: string
+        emails:
+          type: array
+          items:
+            type: object
+            required:
+              - value
+            properties:
+              value:
+                type: string
+              primary:
+                type: boolean
+              type:
+                type: string
+        active:
+          type: boolean
+        roles:
+          type: array
+          items:
+            type: object
+            required:
+              - value
+            properties:
+              value:
+                $ref: '#/components/schemas/Role'
+              primary:
+                type: boolean
+          description: The first one counts
+        id:
+          type: string
+          description: The ID of the agent
+        meta:
+          type: object
+          required:
+            - resourceType
+            - created
+            - lastModified
+            - location
+          properties:
+            resourceType:
+              const: User
+            created:
+              type: string
+              format: date-time
+            lastModified:
+              type: string
+              format: date-time
+            location:
+              type: string
+    ScimList:
+      type: object
+      required:
+        - schemas
+        - totalResults
+        - startIndex
+        - itemsPerPage
+        - Resources
+      properties:
+        schemas:
+          type: array
+          items:
+            type: string
+          description: '`urn:ietf:params:scim:api:messages:2.0:ListResponse`'
+        totalResults:
+          type: integer
+        startIndex:
+          type: integer
+        itemsPerPage:
+          type: integer
+          description: Entries in this answer
+        Resources:
+          type: array
+          items:
+            $ref: '#/components/schemas/ScimUser'
+    ScimPatch:
+      type: object
+      required:
+        - schemas
+        - Operations
+      properties:
+        schemas:
+          type: array
+          items:
+            type: string
+          description: '`urn:ietf:params:scim:api:messages:2.0:PatchOp`'
+        Operations:
+          type: array
+          items:
+            type: object
+            required:
+              - op
+            properties:
+              op:
+                type: string
+                description: '`add`, `replace` or `remove`, without regard to case'
+              path:
+                type: string
+              value: {}
+          minItems: 1
+    ScimError:
+      type: object
+      required:
+        - schemas
+        - status
+      properties:
+        schemas:
+          type: array
+          items:
+            type: string
+          description: '`urn:ietf:params:scim:api:messages:2.0:Error`'
+        status:
+          type: string
+          examples:
+            - '409'
+          description: The HTTP status, as a string
+        scimType:
+          type: string
+          description: '`uniqueness`, `invalidFilter`, `invalidValue`, `invalidSyntax` or `invalidPath`'
+        detail:
+          type: string

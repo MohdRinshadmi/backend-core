@@ -1,0 +1,96 @@
+// The locations service. It knows where drivers are, and forgets it after some seconds.
+// Every call has a deadline of 150 ms (RPC_TIMEOUT_MS). Without a deadline, the server refuses with INVALID_ARGUMENT.
+syntax = "proto3";
+
+package ridenow.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "ridenow/gen/ridenow/v1;ridenowv1";
+
+service LocationsService {
+  // One long stream from each pod of the edge, with the positions of many drivers.
+  rpc ReportPositions(stream ReportPositionsRequest) returns (stream ReportPositionsResponse);
+  // Free drivers around a place, closest first.
+  // If a shard does not answer in time, the others still do, and complete is false.
+  // UNAVAILABLE only if no shard has answered.
+  rpc SearchNearby(SearchNearbyRequest) returns (SearchNearbyResponse);
+  // NOT_FOUND if there was no report within LOCATION_TTL_SECONDS.
+  rpc LocateDriver(LocateDriverRequest) returns (LocateDriverResponse);
+  // Told by dispatch. This is only a filter for the search. PostgreSQL decides who gets a ride.
+  rpc SetAvailability(SetAvailabilityRequest) returns (SetAvailabilityResponse);
+}
+
+message Position {
+  double lat = 1;
+  double lng = 2;
+}
+
+enum VehicleClass {
+  VEHICLE_CLASS_UNSPECIFIED = 0;
+  VEHICLE_CLASS_STANDARD = 1;
+  VEHICLE_CLASS_LARGE = 2;
+}
+
+message PositionReport {
+  string driver_id = 1;
+  Position position = 2;
+  VehicleClass vehicle_class = 3;
+  google.protobuf.Timestamp recorded_at = 4;
+}
+
+message ReportPositionsRequest {
+  // Counts up within one stream.
+  uint64 batch = 1;
+  // At most one for each driver: the newest.
+  repeated PositionReport reports = 2;
+}
+
+message ReportPositionsResponse {
+  uint64 batch = 1;
+  // Drivers whose shard did not take the report. Do not send an ack for them.
+  repeated string failed_driver_ids = 2;
+}
+
+message SearchNearbyRequest {
+  Position center = 1;
+  uint32 radius_m = 2;
+  uint32 limit = 3;
+  // UNSPECIFIED means all.
+  VehicleClass vehicle_class = 4;
+  // Drivers who were asked already.
+  repeated string excluded_driver_ids = 5;
+}
+
+message NearbyDriver {
+  string driver_id = 1;
+  Position position = 2;
+  uint32 distance_m = 3;
+  VehicleClass vehicle_class = 4;
+  google.protobuf.Timestamp recorded_at = 5;
+}
+
+message SearchNearbyResponse {
+  repeated NearbyDriver drivers = 1;
+  bool complete = 2;
+}
+
+message LocateDriverRequest {
+  string driver_id = 1;
+}
+
+message LocateDriverResponse {
+  Position position = 1;
+  string cell = 2;
+  string shard = 3;
+  google.protobuf.Timestamp recorded_at = 4;
+  google.protobuf.Timestamp received_at = 5;
+  bool available = 6;
+}
+
+message SetAvailabilityRequest {
+  string driver_id = 1;
+  bool available = 2;
+}
+
+message SetAvailabilityResponse {}

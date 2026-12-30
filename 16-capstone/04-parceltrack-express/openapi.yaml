@@ -1,0 +1,1318 @@
+openapi: 3.1.0
+info:
+  title: ParcelTrack API
+  version: 2.0.0
+  summary: Shops hand over parcels, scanners report where they are, and customers watch them live.
+  description: |
+    The contract for capstone project 04. Conventions shared by all projects (errors, pagination, idempotency,
+    request IDs, security headers) are described in `16-capstone/BASELINE.md`, section 2.
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below.
+    JSON bodies may have up to 64 KB. Text that contains the character U+0000 gives `422`.
+
+    **Keys.** Every request below `/v1` and `/v2` needs an API key in `X-Api-Key`. A key in the URL is not accepted.
+    A key belongs to an account: a merchant (a shop), or the operator (the delivery company). Things that belong to
+    another account do not exist for the caller (`404`). A missing scope gives `403` with the code `insufficient_scope`.
+
+    | Scope | Allows | Who can have it |
+    |---|---|---|
+    | `shipments:read` | Read shipments and events | merchant |
+    | `shipments:write` | Create shipments | merchant |
+    | `webhooks:manage` | Everything about webhook endpoints and deliveries | merchant |
+    | `keys:manage` | Create, rotate and revoke keys of the own account | both |
+    | `merchants:write` | Create merchants | operator |
+    | `scans:write` | Report scans | operator |
+
+    **Rate limits.** Each key of a merchant has its own token bucket. Every answer to a valid merchant key carries
+    `RateLimit-Limit` (the burst), `RateLimit-Remaining` and `RateLimit-Reset` (seconds until the bucket is full).
+    An empty bucket gives `429` with the code `rate_limited`. Keys of the operator are not limited.
+
+    **Order of checks.** Body size (`413`), key (`401`), rate limit (`429`), scope (`403`), then everything else.
+
+    **Versions.** `/v1` is deprecated and gets no new fields. Every `/v1` response to a valid key carries `Deprecation`,
+    `Sunset` and `Link` with `rel="deprecation"`. After the sunset date, `/v1` answers `410` with the code `version_retired`.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: accounts
+    description: Merchants and API keys
+  - name: shipments
+    description: Parcels and their history
+  - name: scans
+    description: Reports from the scanners
+  - name: tracking
+    description: Public pages for the recipient
+  - name: webhooks
+    description: Messages to the merchant
+  - name: v1
+    description: The old version of the shipments API
+security:
+  - apiKey: []
+
+paths:
+  /healthz:
+    get:
+      tags: [operations]
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: { const: ok }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /readyz:
+    get:
+      tags: [operations]
+      operationId: getReadiness
+      summary: Readiness. Checks PostgreSQL. A Redis failure does not make the service unready.
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema: { type: object }
+        "503":
+          description: "`not_ready`"
+          headers:
+            Retry-After:
+              description: Seconds
+              schema: { type: integer, minimum: 0 }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /version:
+    get:
+      tags: [operations]
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [version, revision]
+                properties:
+                  version: { type: string }
+                  revision: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: getMetrics
+      summary: Prometheus metrics. May listen on a separate port.
+      security: []
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /v2/merchants:
+    post:
+      tags: [accounts]
+      operationId: createMerchant
+      summary: Create a merchant with a first API key
+      description: |
+        Needs `merchants:write`. The first key has every scope that a merchant can have. It is shown only here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewMerchant" }
+      responses:
+        "201":
+          description: The merchant and its first key
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MerchantCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/api-keys/current:
+    get:
+      tags: [accounts]
+      operationId: getCurrentKey
+      summary: The key that this request was sent with
+      description: |
+        Needs no scope. Useful to check a new key.
+      responses:
+        "200":
+          description: Account, key and limit
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CurrentKey" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/api-keys:
+    get:
+      tags: [accounts]
+      operationId: listApiKeys
+      summary: Keys of the own account, the newest first
+      description: |
+        Needs `keys:manage`. Revoked and expired keys are not listed.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: One page of keys
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiKeyPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [accounts]
+      operationId: createApiKey
+      summary: Create a key
+      description: |
+        Needs `keys:manage`. The complete key is shown only in this response, and stored only as a hash.
+        Nobody can give a scope that their own key does not have (`403`, code `scope_not_grantable`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewApiKey" }
+      responses:
+        "201":
+          description: The key
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiKeyCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "409":
+          description: "`too_many_keys`. An account can have 20 valid keys."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/api-keys/{key_id}:
+    parameters:
+      - { $ref: "#/components/parameters/KeyId" }
+    delete:
+      tags: [accounts]
+      operationId: revokeApiKey
+      summary: Revoke a key at once
+      description: |
+        Needs `keys:manage`. The next request with this key gets `401`, on every replica.
+      responses:
+        "204": { description: The key no longer works }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/api-keys/{key_id}/rotate:
+    parameters:
+      - { $ref: "#/components/parameters/KeyId" }
+    post:
+      tags: [accounts]
+      operationId: rotateApiKey
+      summary: Replace a key without downtime
+      description: |
+        Needs `keys:manage`. Creates a new key with the same name and scopes. The old one keeps working for `overlap_seconds`, or until its own expiry if that comes first.
+        The caller needs every scope of the old key (`403`, code `scope_not_grantable`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RotateApiKey" }
+      responses:
+        "201":
+          description: The new key
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiKeyCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /v2/shipments:
+    get:
+      tags: [shipments]
+      operationId: listShipments
+      summary: Shipments of the merchant
+      description: |
+        Needs `shipments:read`. Other query parameters give `422` with the code `unsupported_filter`, and another `sort` gives `unsupported_sort`.
+        A cursor belongs to its filters and its sort order. With others it gives `invalid_cursor`.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/ShipmentStatus" } }
+        - { name: reference, in: query, schema: { type: string, maxLength: 100 } }
+        - { name: tracking_number, in: query, schema: { type: string, maxLength: 40 } }
+        - { name: sort, in: query, schema: { enum: [created_at, "-created_at"], default: "-created_at" } }
+      responses:
+        "200":
+          description: One page of shipments
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShipmentPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [shipments]
+      operationId: createShipment
+      summary: Announce a parcel
+      description: |
+        Needs `shipments:write`. Also records the event `created`.
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewShipment" }
+      responses:
+        "201":
+          description: The shipment
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shipment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "409":
+          description: "`idempotency_request_in_progress`. Instead, the server may wait and replay the response."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/shipments/{shipment_id}:
+    parameters:
+      - { $ref: "#/components/parameters/ShipmentId" }
+    get:
+      tags: [shipments]
+      operationId: getShipment
+      summary: One shipment
+      description: |
+        Needs `shipments:read`.
+      responses:
+        "200":
+          description: The shipment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shipment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/shipments/{shipment_id}/events:
+    parameters:
+      - { $ref: "#/components/parameters/ShipmentId" }
+    get:
+      tags: [shipments]
+      operationId: listShipmentEvents
+      summary: History of a shipment, in the order in which the events were recorded
+      description: |
+        Needs `shipments:read`. New events appear only at the end, so a client that reads all pages misses nothing.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: One page of events
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/events:
+    get:
+      tags: [shipments]
+      operationId: listEvents
+      summary: Events of all shipments of the merchant, the newest first
+      description: |
+        Needs `shipments:read`. Other query parameters give `422` with the code `unsupported_filter`.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: type, in: query, schema: { $ref: "#/components/schemas/EventType" } }
+      responses:
+        "200":
+          description: One page of events
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /v2/scans:
+    post:
+      tags: [scans]
+      operationId: reportScans
+      summary: Report what scanners have seen
+      description: |
+        Needs `scans:write`. A scanner without a connection collects its scans and sends them later, so they can arrive late and in any order.
+
+        - The status of a shipment follows the scan with the latest `occurred_at`. Of two scans at the same time, the one recorded later counts. A late scan appears in the history, but does not change the status.
+        - `scan_id` is unique in the operator's account. A repeated one changes nothing and gives `duplicate`, with the first event.
+        - `occurred_at` may be at most 5 min in the future.
+        - If one scan is invalid, the whole request is refused. An unknown tracking number is a result, not an error.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewScans" }
+      responses:
+        "200":
+          description: One result per scan, in the order of the request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ScanResults" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /track/{tracking_token}:
+    parameters:
+      - { $ref: "#/components/parameters/TrackingToken" }
+    get:
+      tags: [tracking]
+      operationId: track
+      summary: The public view of a parcel
+      description: |
+        For the recipient, without a key. Contains no name, no address and no reference. Sent with `Access-Control-Allow-Origin: *`, so that shops can show it on their pages.
+      security: []
+      responses:
+        "200":
+          description: Status and history, in the order in which things happened
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicTracking" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /track/{tracking_token}/stream:
+    parameters:
+      - { $ref: "#/components/parameters/TrackingToken" }
+    get:
+      tags: [tracking]
+      operationId: streamTracking
+      summary: Follow a parcel live
+      description: |
+        Server-Sent Events, sent with `Access-Control-Allow-Origin: *`.
+
+        - The stream starts with `retry: 3000` and the complete history. With `Last-Event-ID`, only later events are sent. An unknown ID counts as no ID.
+        - Each event has the name `tracking`, the event's ID as `id`, and as `data` a JSON object: the fields of `PublicEvent`, and `status`, the status of the parcel after this event. The order is the one in which the events were recorded.
+        - A comment is sent every 15 s, so that proxies do not close the connection.
+        - When the parcel is `delivered` or `returned`, the server sends this event and closes the stream. The browser then connects again with the last ID and gets `204`, which tells it to stop.
+        - On shutdown the server closes its streams. The browser connects to another replica and continues there.
+      security: []
+      parameters:
+        - { name: Last-Event-ID, in: header, schema: { type: string, maxLength: 100 } }
+      responses:
+        "200":
+          description: The stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "204": { description: The parcel has arrived and nothing newer exists }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503":
+          description: "`too_many_streams`. This process has reached its limit."
+          headers:
+            Retry-After: { $ref: "#/components/headers/RetryAfter" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /v2/webhook-endpoints:
+    get:
+      tags: [webhooks]
+      operationId: listWebhookEndpoints
+      summary: Endpoints, the newest first
+      description: |
+        Needs `webhooks:manage`.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: One page of endpoints
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookEndpointPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [webhooks]
+      operationId: createWebhookEndpoint
+      summary: Register a URL that receives messages
+      description: |
+        Needs `webhooks:manage`.
+
+        The URL must use `https` on port 443, without a user name or password. If the host is a private, local or reserved address, or its name resolves to one, the answer is `422` with the code `url_not_allowed`. It is always the same text, without the reason. A name that cannot be resolved right now is accepted.
+        The addresses are checked again for each connection. Exceptions are possible only in the configuration, as `host:port`. For these, `http` is allowed too.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewWebhookEndpoint" }
+      responses:
+        "201":
+          description: The endpoint and its secret. The secret is shown only here.
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookEndpointCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "409":
+          description: "`too_many_endpoints`. A merchant can have 10."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/webhook-endpoints/{endpoint_id}:
+    parameters:
+      - { $ref: "#/components/parameters/EndpointId" }
+    get:
+      tags: [webhooks]
+      operationId: getWebhookEndpoint
+      summary: One endpoint
+      description: |
+        Needs `webhooks:manage`.
+      responses:
+        "200":
+          description: The endpoint
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookEndpoint" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [webhooks]
+      operationId: updateWebhookEndpoint
+      summary: Turn an endpoint off or on, or choose other events
+      description: |
+        Needs `webhooks:manage`. A disabled endpoint gets no new messages, and its pending ones become `dead`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateWebhookEndpoint" }
+      responses:
+        "200":
+          description: The endpoint
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookEndpoint" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [webhooks]
+      operationId: deleteWebhookEndpoint
+      summary: Delete an endpoint with its deliveries
+      description: |
+        Needs `webhooks:manage`.
+      responses:
+        "204": { description: Deleted. Nothing more is sent. }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/webhook-endpoints/{endpoint_id}/rotate-secret:
+    parameters:
+      - { $ref: "#/components/parameters/EndpointId" }
+    post:
+      tags: [webhooks]
+      operationId: rotateWebhookSecret
+      summary: Replace the signing secret
+      description: |
+        Needs `webhooks:manage`. For 24 h, each message carries two signatures, one with the old and one with the new secret.
+      responses:
+        "200":
+          description: The endpoint with its new secret
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookEndpointCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/webhook-deliveries:
+    get:
+      tags: [webhooks]
+      operationId: listWebhookDeliveries
+      summary: Deliveries, the newest first
+      description: |
+        Needs `webhooks:manage`. They are kept for 30 days.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: endpoint_id, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/DeliveryStatus" } }
+      responses:
+        "200":
+          description: One page of deliveries
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeliveryPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/webhook-deliveries/{delivery_id}:
+    parameters:
+      - { $ref: "#/components/parameters/DeliveryId" }
+    get:
+      tags: [webhooks]
+      operationId: getWebhookDelivery
+      summary: One delivery with all attempts
+      description: |
+        Needs `webhooks:manage`.
+      responses:
+        "200":
+          description: The delivery
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delivery" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v2/webhook-deliveries/{delivery_id}/replay:
+    parameters:
+      - { $ref: "#/components/parameters/DeliveryId" }
+    post:
+      tags: [webhooks]
+      operationId: replayWebhookDelivery
+      summary: Send a dead delivery again
+      description: |
+        Needs `webhooks:manage`. It gets the full number of attempts again, with the same `webhook-id` and body.
+      responses:
+        "202":
+          description: The delivery, `pending` again
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Delivery" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`delivery_not_dead` or `endpoint_disabled`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /v1/shipments:
+    get:
+      tags: [v1]
+      operationId: listShipmentsV1
+      summary: Shipments, the newest first
+      deprecated: true
+      description: |
+        Needs `shipments:read`. Use `GET /v2/shipments`. `PROBLEM` finds `delivery_failed` and `returned`.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/StatusV1" } }
+        - { name: reference, in: query, schema: { type: string, maxLength: 100 } }
+      responses:
+        "200":
+          description: One page of shipments
+          headers:
+            Deprecation: { $ref: "#/components/headers/Deprecation" }
+            Sunset: { $ref: "#/components/headers/Sunset" }
+            Link: { $ref: "#/components/headers/DeprecationLink" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShipmentPageV1" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "410": { $ref: "#/components/responses/Retired" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [v1]
+      operationId: createShipmentV1
+      summary: Announce a parcel
+      deprecated: true
+      description: |
+        Needs `shipments:write`. Use `POST /v2/shipments`.
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewShipmentV1" }
+      responses:
+        "201":
+          description: The shipment
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+            Deprecation: { $ref: "#/components/headers/Deprecation" }
+            Sunset: { $ref: "#/components/headers/Sunset" }
+            Link: { $ref: "#/components/headers/DeprecationLink" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShipmentV1" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "409":
+          description: "`idempotency_request_in_progress`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "410": { $ref: "#/components/responses/Retired" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v1/shipments/{shipment_id}:
+    parameters:
+      - { $ref: "#/components/parameters/ShipmentId" }
+    get:
+      tags: [v1]
+      operationId: getShipmentV1
+      summary: One shipment
+      deprecated: true
+      description: |
+        Needs `shipments:read`. Use `GET /v2/shipments/{shipment_id}`.
+      responses:
+        "200":
+          description: The shipment
+          headers:
+            Deprecation: { $ref: "#/components/headers/Deprecation" }
+            Sunset: { $ref: "#/components/headers/Sunset" }
+            Link: { $ref: "#/components/headers/DeprecationLink" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ShipmentV1" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "410": { $ref: "#/components/responses/Retired" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /v1/shipments/{shipment_id}/events:
+    parameters:
+      - { $ref: "#/components/parameters/ShipmentId" }
+    get:
+      tags: [v1]
+      operationId: listShipmentEventsV1
+      summary: History of a shipment
+      deprecated: true
+      description: |
+        Needs `shipments:read`. Use `GET /v2/shipments/{shipment_id}/events`.
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: One page of events
+          headers:
+            Deprecation: { $ref: "#/components/headers/Deprecation" }
+            Sunset: { $ref: "#/components/headers/Sunset" }
+            Link: { $ref: "#/components/headers/DeprecationLink" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPageV1" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/InsufficientScope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "410": { $ref: "#/components/responses/Retired" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+webhooks:
+  shipmentEvent:
+    post:
+      tags: [webhooks]
+      operationId: receiveShipmentEvent
+      summary: What ParcelTrack sends to a merchant
+      description: |
+        Signed as in Standard Webhooks v1. `webhook-id` is the ID of the delivery and stays the same for every attempt.
+        Messages can arrive more than once and in any order.
+
+        - Any `2xx` within 10 s is a success. The body of the answer is ignored.
+        - Everything else is a failure and is tried again after 5 s, 30 s, 2 min, 10 min, 30 min, 1 h and 2 h, each up to 20% longer. Redirects are not followed.
+        - After 8 attempts, about 4 h later, the delivery is `dead`. It can be sent again through the API.
+        - `410` disables the endpoint at once.
+        - One host gets at most 10 requests at the same time, over at most 10 connections per worker. More messages wait.
+      security:
+        - webhookSignature: []
+      parameters:
+        - { name: webhook-id, in: header, required: true, schema: { type: string } }
+        - { name: webhook-timestamp, in: header, required: true, schema: { type: string, description: Unix seconds of this attempt } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookMessage" }
+      responses:
+        "2XX": { description: Received }
+        "410": { description: Do not send anything here again }
+
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: "`ptk_<public part>_<secret part>`"
+    webhookSignature:
+      type: apiKey
+      in: header
+      name: webhook-signature
+      description: Standard Webhooks v1
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+    KeyId:
+      name: key_id
+      in: path
+      required: true
+      schema: { type: string }
+    ShipmentId:
+      name: shipment_id
+      in: path
+      required: true
+      schema: { type: string }
+    EndpointId:
+      name: endpoint_id
+      in: path
+      required: true
+      schema: { type: string }
+    DeliveryId:
+      name: delivery_id
+      in: path
+      required: true
+      schema: { type: string }
+    TrackingToken:
+      name: tracking_token
+      in: path
+      required: true
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: Scoped to the account and kept for 24 h. Only successful responses are stored.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+
+  headers:
+    Location:
+      description: Path or URL of the new resource
+      schema: { type: string }
+    IdempotentReplayed:
+      description: "`true` when this is the stored response of an earlier request with the same key"
+      schema: { type: string, const: "true" }
+    RetryAfter:
+      description: Seconds
+      schema: { type: integer, minimum: 0 }
+    Deprecation:
+      description: RFC 9745. `@` and Unix seconds.
+      schema: { type: string, examples: ["@1798761600"] }
+    Sunset:
+      description: RFC 8594. An HTTP date.
+      schema: { type: string, examples: ["Fri, 31 Dec 2027 23:59:59 GMT"] }
+    DeprecationLink:
+      description: Where the migration guide is
+      schema: { type: string, examples: ['<https://docs.parceltrack.example/v2>; rel="deprecation"'] }
+
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. The key is missing, unknown, revoked or expired. The answer does not say which."
+      headers:
+        WWW-Authenticate:
+          description: "`ApiKey`"
+          schema: { type: string }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    InsufficientScope:
+      description: "`insufficient_scope`. `detail` names the scope that is missing."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: "`not_found`. It does not exist, or it belongs to somebody else."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    RateLimited:
+      description: "`rate_limited`"
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Retired:
+      description: "`version_retired`. The sunset date has passed."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `unsupported_sort`, `idempotency_key_reused`, `url_not_allowed`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Problem:
+      description: "Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413) or `unsupported_media_type` (415)"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string }
+        detail: { type: string }
+        instance: { type: string }
+        request_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [path, code, message]
+            properties:
+              path: { type: string, examples: ["scans[0].occurred_at"] }
+              code: { type: string }
+              message: { type: string }
+    Scope:
+      enum: [shipments:read, shipments:write, webhooks:manage, keys:manage, merchants:write, scans:write]
+    RateLimit:
+      type: object
+      additionalProperties: false
+      required: [per_second, burst]
+      properties:
+        per_second: { type: integer, minimum: 1, maximum: 1000, description: How many tokens the bucket gets back per second }
+        burst: { type: integer, minimum: 1, maximum: 2000, description: How many tokens the bucket holds }
+    NewMerchant:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        rate_limit: { $ref: "#/components/schemas/RateLimit", description: The default is 50 per second and a burst of 100 }
+    Merchant:
+      type: object
+      additionalProperties: false
+      required: [id, name, rate_limit, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        rate_limit: { $ref: "#/components/schemas/RateLimit" }
+        created_at: { type: string, format: date-time }
+    MerchantCreated:
+      type: object
+      additionalProperties: false
+      required: [merchant, api_key]
+      properties:
+        merchant: { $ref: "#/components/schemas/Merchant" }
+        api_key: { $ref: "#/components/schemas/ApiKeyCreated" }
+    ApiKey:
+      type: object
+      additionalProperties: false
+      required: [id, name, prefix, scopes, created_at, expires_at, last_used_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix: { type: string, description: "The public part, to recognise the key", examples: [ptk_8f3kQ2nB] }
+        scopes: { type: array, items: { $ref: "#/components/schemas/Scope" } }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time, description: Up to one minute behind }
+    ApiKeyCreated:
+      type: object
+      additionalProperties: false
+      required: [id, name, prefix, scopes, created_at, expires_at, last_used_at, key]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix: { type: string, description: "The public part, to recognise the key", examples: [ptk_8f3kQ2nB] }
+        scopes: { type: array, items: { $ref: "#/components/schemas/Scope" } }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time, description: Up to one minute behind }
+        key: { type: string, pattern: "^ptk_[A-Za-z0-9]+_[A-Za-z0-9]{32,}$" }
+    ApiKeyPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/ApiKey" } }
+        next_cursor: { type: [string, "null"] }
+    CurrentKey:
+      type: object
+      additionalProperties: false
+      required: [account, api_key, rate_limit]
+      properties:
+        account: { type: object, additionalProperties: false, required: [id, name, type], properties: { id: { type: string }, name: { type: string }, type: { enum: [merchant, operator] } } }
+        api_key: { $ref: "#/components/schemas/ApiKey" }
+        rate_limit: { oneOf: [ { $ref: "#/components/schemas/RateLimit" }, { type: "null" } ], description: "`null` for the operator" }
+    NewApiKey:
+      type: object
+      additionalProperties: false
+      required: [name, scopes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        scopes: { type: array, minItems: 1, uniqueItems: true, items: { $ref: "#/components/schemas/Scope" } }
+        expires_at: { type: [string, "null"], format: date-time, description: In the future }
+    RotateApiKey:
+      type: object
+      additionalProperties: false
+      properties:
+        overlap_seconds: { type: integer, minimum: 0, maximum: 604800, default: 86400 }
+    ShipmentStatus:
+      enum: [created, in_transit, out_for_delivery, delivery_failed, delivered, returned]
+    EventType:
+      description: "`picked_up` and `arrived_at_depot` give the status `in_transit`. Every other type gives the status with the same name."
+      enum: [created, picked_up, arrived_at_depot, out_for_delivery, delivery_failed, delivered, returned]
+    Address:
+      type: object
+      additionalProperties: false
+      required: [line1, postal_code, city, country]
+      properties:
+        line1: { type: string, minLength: 1, maxLength: 100 }
+        line2: { type: [string, "null"], minLength: 1, maxLength: 100 }
+        postal_code: { type: string, minLength: 1, maxLength: 12 }
+        city: { type: string, minLength: 1, maxLength: 100 }
+        country: { type: string, pattern: "^[A-Z]{2}$", description: ISO 3166-1 alpha-2 }
+    Recipient:
+      type: object
+      additionalProperties: false
+      required: [name, address]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        address: { $ref: "#/components/schemas/Address" }
+    NewShipment:
+      type: object
+      additionalProperties: false
+      required: [recipient]
+      properties:
+        reference: { type: [string, "null"], minLength: 1, maxLength: 100, description: For example the order number of the shop }
+        recipient: { $ref: "#/components/schemas/Recipient" }
+    Shipment:
+      type: object
+      additionalProperties: false
+      required: [id, tracking_number, tracking_url, reference, status, recipient, created_at, updated_at, delivered_at]
+      properties:
+        id: { type: string }
+        tracking_number: { type: string, pattern: "^PT[0-9]{12}$" }
+        tracking_url: { type: string, format: uri, description: "The public address `/track/{tracking_token}`. The token has at least 128 random bits." }
+        reference: { type: [string, "null"] }
+        status: { $ref: "#/components/schemas/ShipmentStatus" }
+        recipient: { $ref: "#/components/schemas/Recipient" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time, description: When the newest event was recorded }
+        delivered_at: { type: [string, "null"], format: date-time, description: "`occurred_at` of the delivery, while the status is `delivered`" }
+    ShipmentPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Shipment" } }
+        next_cursor: { type: [string, "null"] }
+    Location:
+      type: object
+      additionalProperties: false
+      required: [city, country]
+      properties:
+        city: { type: string, minLength: 1, maxLength: 100 }
+        country: { type: string, pattern: "^[A-Z]{2}$" }
+    Event:
+      type: object
+      additionalProperties: false
+      required: [id, shipment_id, type, occurred_at, recorded_at, location]
+      properties:
+        id: { type: string }
+        shipment_id: { type: string }
+        type: { $ref: "#/components/schemas/EventType" }
+        occurred_at: { type: string, format: date-time, description: When it happened }
+        recorded_at: { type: string, format: date-time, description: When ParcelTrack learned about it }
+        location: { oneOf: [ { $ref: "#/components/schemas/Location" }, { type: "null" } ] }
+    EventPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Event" } }
+        next_cursor: { type: [string, "null"] }
+    NewScans:
+      type: object
+      additionalProperties: false
+      required: [scans]
+      properties:
+        scans: { type: array, minItems: 1, maxItems: 100, items: { $ref: "#/components/schemas/NewScan" } }
+    NewScan:
+      type: object
+      additionalProperties: false
+      required: [scan_id, tracking_number, type, occurred_at]
+      properties:
+        scan_id: { type: string, minLength: 1, maxLength: 64 }
+        tracking_number: { type: string, minLength: 1, maxLength: 40 }
+        type: { enum: [picked_up, arrived_at_depot, out_for_delivery, delivery_failed, delivered, returned] }
+        occurred_at: { type: string, format: date-time }
+        location: { oneOf: [ { $ref: "#/components/schemas/Location" }, { type: "null" } ] }
+    ScanResults:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results: { type: array, items: { $ref: "#/components/schemas/ScanResult" } }
+    ScanResult:
+      type: object
+      additionalProperties: false
+      required: [scan_id, result, event_id]
+      properties:
+        scan_id: { type: string }
+        result: { enum: [recorded, duplicate, unknown_shipment] }
+        event_id: { type: [string, "null"] }
+    PublicEvent:
+      type: object
+      additionalProperties: false
+      required: [id, type, occurred_at, location]
+      properties:
+        id: { type: string }
+        type: { $ref: "#/components/schemas/EventType" }
+        occurred_at: { type: string, format: date-time }
+        location: { oneOf: [ { $ref: "#/components/schemas/Location" }, { type: "null" } ] }
+    PublicTracking:
+      type: object
+      additionalProperties: false
+      required: [tracking_number, merchant_name, status, delivered_at, events]
+      properties:
+        tracking_number: { type: string }
+        merchant_name: { type: string }
+        status: { $ref: "#/components/schemas/ShipmentStatus" }
+        delivered_at: { type: [string, "null"], format: date-time }
+        events: { type: array, items: { $ref: "#/components/schemas/PublicEvent" } }
+    WebhookEventType:
+      enum: [shipment.created, shipment.status_changed]
+    DeliveryStatus:
+      enum: [pending, delivered, dead]
+    NewWebhookEndpoint:
+      type: object
+      additionalProperties: false
+      required: [url, event_types]
+      properties:
+        url: { type: string, maxLength: 2000 }
+        event_types: { type: array, minItems: 1, uniqueItems: true, items: { $ref: "#/components/schemas/WebhookEventType" } }
+    UpdateWebhookEndpoint:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        enabled: { type: boolean }
+        event_types: { type: array, minItems: 1, uniqueItems: true, items: { $ref: "#/components/schemas/WebhookEventType" } }
+    WebhookEndpoint:
+      type: object
+      additionalProperties: false
+      required: [id, url, event_types, enabled, disabled_reason, created_at]
+      properties:
+        id: { type: string }
+        url: { type: string }
+        event_types: { type: array, minItems: 1, uniqueItems: true, items: { $ref: "#/components/schemas/WebhookEventType" } }
+        enabled: { type: boolean }
+        disabled_reason: { enum: [manual, gone, null], description: "`gone` after the receiver answered `410`" }
+        created_at: { type: string, format: date-time }
+    WebhookEndpointCreated:
+      type: object
+      additionalProperties: false
+      required: [id, url, event_types, enabled, disabled_reason, created_at, secret]
+      properties:
+        id: { type: string }
+        url: { type: string }
+        event_types: { type: array, minItems: 1, uniqueItems: true, items: { $ref: "#/components/schemas/WebhookEventType" } }
+        enabled: { type: boolean }
+        disabled_reason: { enum: [manual, gone, null], description: "`gone` after the receiver answered `410`" }
+        created_at: { type: string, format: date-time }
+        secret: { type: string, pattern: "^whsec_[A-Za-z0-9+/]+=*$" }
+    WebhookEndpointPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/WebhookEndpoint" } }
+        next_cursor: { type: [string, "null"] }
+    Delivery:
+      type: object
+      additionalProperties: false
+      required: [id, endpoint_id, status, payload, attempts, next_attempt_at, created_at]
+      properties:
+        id: { type: string, description: Sent as `webhook-id` }
+        endpoint_id: { type: string }
+        status: { $ref: "#/components/schemas/DeliveryStatus" }
+        payload: { $ref: "#/components/schemas/WebhookMessage" }
+        attempts: { type: array, items: { $ref: "#/components/schemas/Attempt" } }
+        next_attempt_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+    DeliveryPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Delivery" } }
+        next_cursor: { type: [string, "null"] }
+    Attempt:
+      type: object
+      additionalProperties: false
+      required: [at, response_status, error, duration_ms]
+      properties:
+        at: { type: string, format: date-time }
+        response_status: { type: [integer, "null"] }
+        error: { enum: [timeout, connection_failed, address_not_allowed, null], description: "Set when there was no answer. The answer's body is never shown." }
+        duration_ms: { type: integer }
+    WebhookMessage:
+      type: object
+      additionalProperties: false
+      required: [type, timestamp, data]
+      properties:
+        type: { $ref: "#/components/schemas/WebhookEventType" }
+        timestamp: { type: string, format: date-time, description: When the event was recorded }
+        data: { $ref: "#/components/schemas/WebhookData" }
+    WebhookData:
+      type: object
+      additionalProperties: false
+      required: [shipment_id, tracking_number, reference, status, previous_status, occurred_at]
+      properties:
+        shipment_id: { type: string }
+        tracking_number: { type: string }
+        reference: { type: [string, "null"] }
+        status: { $ref: "#/components/schemas/ShipmentStatus" }
+        previous_status: { enum: [created, in_transit, out_for_delivery, delivery_failed, delivered, returned, null], description: "`null` for `shipment.created`" }
+        occurred_at: { type: string, format: date-time }
+    StatusV1:
+      enum: [NEW, IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED, PROBLEM]
+      description: "`created` is `NEW`. Both `delivery_failed` and `returned` are `PROBLEM`."
+    NewShipmentV1:
+      type: object
+      additionalProperties: false
+      required: [recipient_name, address_line1, postal_code, city, country]
+      properties:
+        reference: { type: [string, "null"], minLength: 1, maxLength: 100 }
+        recipient_name: { type: string, minLength: 1, maxLength: 100 }
+        address_line1: { type: string, minLength: 1, maxLength: 100 }
+        address_line2: { type: [string, "null"], minLength: 1, maxLength: 100 }
+        postal_code: { type: string, minLength: 1, maxLength: 12 }
+        city: { type: string, minLength: 1, maxLength: 100 }
+        country: { type: string, pattern: "^[A-Z]{2}$" }
+    ShipmentV1:
+      type: object
+      additionalProperties: false
+      required: [id, tracking_number, reference, status, recipient_name, address_line1, address_line2, postal_code, city, country, created_at, updated_at]
+      properties:
+        id: { type: string }
+        tracking_number: { type: string }
+        reference: { type: [string, "null"], minLength: 1, maxLength: 100 }
+        status: { $ref: "#/components/schemas/StatusV1" }
+        recipient_name: { type: string, minLength: 1, maxLength: 100 }
+        address_line1: { type: string, minLength: 1, maxLength: 100 }
+        address_line2: { type: [string, "null"], minLength: 1, maxLength: 100 }
+        postal_code: { type: string, minLength: 1, maxLength: 12 }
+        city: { type: string, minLength: 1, maxLength: 100 }
+        country: { type: string, pattern: "^[A-Z]{2}$" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ShipmentPageV1:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/ShipmentV1" } }
+        next_cursor: { type: [string, "null"] }
+    EventV1:
+      type: object
+      additionalProperties: false
+      required: [id, status, timestamp, city, country]
+      properties:
+        id: { type: string }
+        status: { $ref: "#/components/schemas/StatusV1" }
+        timestamp: { type: string, format: date-time, description: When it happened }
+        city: { type: [string, "null"] }
+        country: { type: [string, "null"] }
+    EventPageV1:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/EventV1" } }
+        next_cursor: { type: [string, "null"] }

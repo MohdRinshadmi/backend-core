@@ -23,8 +23,6 @@ In Modules 01 to 15, every topic folder is a study kit:
 | `interview.md` | Prepare, from basic to advanced |
 | `resources.md` | Read the original sources |
 
-Topics in later modules have the lesson, and some have code. Their other files are added module by module.
-
 Module 01 → Topic 01 (HTTP) is the long-form version, with the **full template**:
 
 - What it is · Why it exists · Problem it solves · History
@@ -57,16 +55,28 @@ Module 01 → Topic 01 (HTTP) is the long-form version, with the **full template
 | 13 | [Testing](13-testing/) | Strategy, unit tests, mocks and fakes, integration, API, contracts, e2e, test data, property-based, coverage and mutation… |
 | 14 | [Production Engineering](14-production-engineering/) | Config, feature flags, startup, blast radius, capacity, disaster recovery, chaos, incidents… |
 | 15 | [Development Workflow](15-development-workflow/) | Git internals, branching, rebase and bisect, conventional commits, PRs and reviews, linting, hooks, dependencies… |
-| 16 | [Capstone](16-capstone/) | Production-grade system combining everything |
+| 16 | [Capstone](16-capstone/) | 14 project briefs with contracts, milestones and acceptance tests: booking, payments, search, live tracking, flash sales, ride hailing… |
 
 ## Progress tracker
 
-- [ ] **M01** HTTP Fundamentals
-  - [ ] 01 HTTP ← **you are here**
-  - [ ] 02 HTTPS
-  - [ ] 03 HTTP Methods
-  - [ ] … (see module index)
-- [ ] M02–M16
+Tick a module when you have finished all of its topics. Each module's own README lists its topics.
+
+- [ ] **M01** [HTTP Fundamentals](01-http-fundamentals/) (17 topics) ← **start here**
+- [ ] **M02** [Authentication & Authorization](02-authentication-authorization/) (11 topics)
+- [ ] **M03** [API Development](03-api-development/) (10 topics)
+- [ ] **M04** [Databases](04-databases/) (11 topics)
+- [ ] **M05** [Caching](05-caching/) (8 topics)
+- [ ] **M06** [Backend Architecture](06-backend-architecture/) (11 topics)
+- [ ] **M07** [Performance & Scalability](07-performance-scalability/) (11 topics)
+- [ ] **M08** [Security](08-security/) (12 topics)
+- [ ] **M09** [Background Processing](09-background-processing/) (9 topics)
+- [ ] **M10** [Search & File Handling](10-search-file-handling/) (10 topics)
+- [ ] **M11** [DevOps](11-devops/) (10 topics)
+- [ ] **M12** [Monitoring](12-monitoring/) (10 topics)
+- [ ] **M13** [Testing](13-testing/) (10 topics)
+- [ ] **M14** [Production Engineering](14-production-engineering/) (8 topics)
+- [ ] **M15** [Development Workflow](15-development-workflow/) (8 topics)
+- [ ] **M16** [Capstone](16-capstone/) (14 projects)
 
 _Language for all runnable examples: **Node.js + TypeScript** (with plain-HTTP and framework variants where useful)._
 

@@ -1,0 +1,1411 @@
+openapi: 3.1.0
+info:
+  title: RideNow API
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    Riders ask for a car, and drivers say where they are. The rules for errors, pagination and idempotency are in the
+    [baseline](../BASELINE.md). Messages of the WebSocket and of Kafka are in [asyncapi.yaml](asyncapi.yaml), and the calls between services
+    are in [proto/](proto/ridenow/v1/locations.proto).
+
+
+    **Who are you?** An identity service, which is not a part of this project, gives out access tokens: JWT with `ES256`, `iss` =
+    `AUTH_ISSUER`, `aud` = `ridenow`, `sub` = ID of the person, `role` = `rider` or `driver`, and a life of 5 minutes. The public keys are
+    in `AUTH_JWKS`. A token with `exp` more than 5 minutes after `iat` is refused.
+
+
+    **What is promised**
+
+
+    * A ride has at most one driver, and a driver has at most one ride. Always, also when a part of the system is cut off.
+
+    * A position is a hint. It may be some seconds old, or missing for a moment.
+
+    * A price that was shown is the price that is paid.
+
+
+    **Limits.** 16 KB for a body.
+
+
+    **Order of checks.** Body size (`413`), token or key (`401`), rate (`429`), role (`403`), broken JSON and a missing key (`400`), input
+    (`422`), existence (`404`), state (`409`).
+servers:
+  - url: http://localhost:8080
+    description: The gateway in the kind cluster
+tags:
+  - name: rider
+    description: I need a car
+  - name: driver
+    description: I have a car
+  - name: ride
+    description: The two of us
+  - name: stream
+    description: Live
+  - name: operations
+    description: Health, shards and invariants
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness of the edge
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        "503":
+          description: "`not_ready`, also while the service is stopping"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit, and the pod that answers
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - revision
+                  - instance
+                properties:
+                  version:
+                    type: string
+                  revision:
+                    type: string
+                    description: Git commit
+                  instance:
+                    type: string
+                    description: Name of the pod
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. Not reachable from outside of the cluster.
+      security: []
+      description: Every service has this route. Prometheus reads it inside of the cluster. The gateway answers `404`.
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/driver:
+    put:
+      tags:
+        - driver
+      operationId: putDriver
+      summary: My name and my car. Without this, nobody gets offers
+      description: Only for drivers. Another role gets `403 forbidden`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - display_name
+                - vehicle
+              properties:
+                display_name:
+                  type: string
+                  minLength: 1
+                  maxLength: 60
+                vehicle:
+                  $ref: "#/components/schemas/Vehicle"
+              additionalProperties: false
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Driver"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: "`driver_on_trip`: the car cannot change during a ride"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - driver
+      operationId: getDriver
+      summary: My name and my car
+      responses:
+        "200":
+          description: Me
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Driver"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /offers/{offer_id}:
+    parameters:
+      - $ref: "#/components/parameters/OfferId"
+    get:
+      tags:
+        - driver
+      operationId: getOffer
+      summary: One offer, for the driver who got it
+      description: Offers arrive over the stream. This route is for somebody whose connection was broken in this moment.
+      responses:
+        "200":
+          description: The offer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Offer"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /offers/{offer_id}/acceptance:
+    parameters:
+      - $ref: "#/components/parameters/OfferId"
+    post:
+      tags:
+        - driver
+      operationId: acceptOffer
+      summary: Take this ride
+      description: The ride belongs to the driver when the answer comes. The same driver may ask again, and gets the same answer.
+      responses:
+        "200":
+          description: The ride is mine
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ride"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`offer_closed`: too late, refused, or the rider has cancelled"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /offers/{offer_id}/refusal:
+    parameters:
+      - $ref: "#/components/parameters/OfferId"
+    post:
+      tags:
+        - driver
+      operationId: refuseOffer
+      summary: Not this one. The next driver is asked at once
+      responses:
+        "204":
+          description: Refused. Also if it was closed before
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /rides/{ride_id}/arrival:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags:
+        - driver
+      operationId: arrive
+      summary: I am at the pickup
+      description: From `matched` to the next status. The same call a second time changes nothing, and gives the same answer.
+      responses:
+        "200":
+          description: The ride
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ride"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`invalid_ride_status`: this step does not fit"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /rides/{ride_id}/start:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags:
+        - driver
+      operationId: startRide
+      summary: The rider is in the car
+      description: From `arrived` to the next status. The same call a second time changes nothing, and gives the same answer.
+      responses:
+        "200":
+          description: The ride
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ride"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`invalid_ride_status`: this step does not fit"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /rides/{ride_id}/completion:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags:
+        - driver
+      operationId: completeRide
+      summary: We are there
+      description: From `in_progress` to the next status. The same call a second time changes nothing, and gives the same answer.
+      responses:
+        "200":
+          description: The ride
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ride"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`invalid_ride_status`: this step does not fit"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /stream/tickets:
+    post:
+      tags:
+        - stream
+      operationId: createStreamTicket
+      summary: A ticket for the WebSocket
+      description: Browsers cannot send an `Authorization` header with a WebSocket, and a token does not belong into a URL. So there is a ticket.
+        It works once, for `TICKET_SECONDS`, on every pod.
+      responses:
+        "201":
+          description: Use it at once
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - ticket
+                  - expires_at
+                properties:
+                  ticket:
+                    type: string
+                  expires_at:
+                    type: string
+                    format: date-time
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /stream:
+    get:
+      tags:
+        - stream
+      operationId: openStream
+      summary: The WebSocket
+      description: All messages are in [asyncapi.yaml](asyncapi.yaml). A ticket that is wrong or used gives `401`, or a connection that is closed
+        with `4401` at once.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Ticket"
+      responses:
+        "101":
+          description: Now we speak WebSocket
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /drivers/nearby:
+    get:
+      tags:
+        - rider
+      operationId: listNearbyDrivers
+      summary: Free cars around a place, closest first
+      description: >-
+        At most 20. Nobody can see who drives there: no ID, and a position that is only right to about 100 m. Another role gets `403
+        forbidden`.
+
+
+        A position is at most 3 seconds old plus the time between two reports. If a part of the map cannot be read right now, the answer
+        comes without it, and `complete` is `false`. This is better than no answer.
+      parameters:
+        - $ref: "#/components/parameters/Lat"
+        - $ref: "#/components/parameters/Lng"
+        - $ref: "#/components/parameters/Radius"
+        - $ref: "#/components/parameters/VehicleClass"
+      responses:
+        "200":
+          description: The cars
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - complete
+                  - as_of
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NearbyDriver"
+                    maxItems: 20
+                  complete:
+                    type: boolean
+                    description: "`false`: one or more shards did not answer in time"
+                  as_of:
+                    type: string
+                    format: date-time
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`locations_unavailable`: nobody could answer in time"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /quotes:
+    post:
+      tags:
+        - rider
+      operationId: createQuote
+      summary: What would it cost?
+      description: >-
+        The price is fixed for `QUOTE_SECONDS`, and the ride costs exactly this.
+
+
+        * `km` = great-circle distance × 1.3, `minutes` = km × 2 (30 km/h)
+
+        * `base` = 250 + 120 × km + 25 × minutes for `standard`, and 1.5 times this for `large`
+
+        * `price` = max(500, base × `surge_multiplier`), rounded to whole cents
+
+
+        `surge_multiplier` is between 1.0 and 3.0, in steps of 0.1. With `demand` = rides that are searching within 3 km, and `supply` =
+        free drivers within 3 km, it is 1 + 0.2 × (demand − supply), and never less than 1.0. It may be up to 5 seconds old. If the
+        positions cannot be read, it is 1.0: a price without a surcharge is better than no price. Another role gets `403 forbidden`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - pickup
+                - destination
+                - vehicle_class
+              properties:
+                pickup:
+                  $ref: "#/components/schemas/Position"
+                destination:
+                  $ref: "#/components/schemas/Position"
+                vehicle_class:
+                  $ref: "#/components/schemas/VehicleClass"
+              additionalProperties: false
+      responses:
+        "201":
+          description: The offer of a price
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Quote"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`pricing_unavailable`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /rides:
+    post:
+      tags:
+        - rider
+      operationId: createRide
+      summary: Ask for a car
+      description: >-
+        The answer comes at once, with the status `searching`. Everything after it comes over the stream, or with `GET /rides/{ride_id}`.
+
+
+        One driver after the other gets an offer, the one with the shortest way first, for `OFFER_SECONDS`. Who refuses, or does not answer,
+        is not asked again for this ride. After `SEARCH_SECONDS` without a driver, the status is `no_driver`. Another role gets `403
+        forbidden`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - quote_id
+              properties:
+                quote_id:
+                  type: string
+              additionalProperties: false
+      responses:
+        "201":
+          description: We are searching
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/Replayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ride"
+        "400":
+          description: "`idempotency_key_required`, or `malformed_json`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "`quote_not_found`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`ride_already_active`, `quote_expired`, `quote_already_used`, or `idempotency_request_in_progress`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - ride
+      operationId: listRides
+      summary: My rides, as a rider or as a driver, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Ride"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /rides/{ride_id}:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    get:
+      tags:
+        - ride
+      operationId: getRide
+      summary: One ride, for the two people in it
+      responses:
+        "200":
+          description: The ride
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ride"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /rides/{ride_id}/cancellation:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    post:
+      tags:
+        - ride
+      operationId: cancelRide
+      summary: I do not want this any more
+      description: "A **rider** ends the ride. This is free until the driver has arrived. After that, it costs 5.00. A **driver** gives the ride
+        back: the status is `searching` again, and somebody else is asked. From then on, it is `404` for the first driver. When the ride has
+        started, nobody can cancel it. If a rider calls a second time, nothing changes."
+      responses:
+        "200":
+          description: The ride
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ride"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`invalid_ride_status`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /rides/{ride_id}/receipt:
+    parameters:
+      - $ref: "#/components/parameters/RideId"
+    get:
+      tags:
+        - ride
+      operationId: getReceipt
+      summary: The receipt, for the rider
+      description: It is written after the ride, by another service, usually within one second. There is never a second one.
+      responses:
+        "200":
+          description: The receipt
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Receipt"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`receipt_not_ready`: the ride is not over, or the receipt is on its way. A ride that cost nothing never gets one"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/shards:
+    get:
+      tags:
+        - operations
+      operationId: listShards
+      summary: The shards of the locations
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: All shards of the ring
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - ring_version
+                  - shards
+                properties:
+                  ring_version:
+                    type: integer
+                    minimum: 1
+                    description: Grows with every change of the ring
+                  shards:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - name
+                        - status
+                        - drivers
+                      properties:
+                        name:
+                          type: string
+                        status:
+                          type: string
+                          enum:
+                            - up
+                            - down
+                        drivers:
+                          type: integer
+                          minimum: 0
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/ring/simulation:
+    post:
+      tags:
+        - operations
+      operationId: simulateRing
+      summary: Which shard would have this place?
+      description: Calculates with the same code as the live system, and changes nothing. With this, you can try a ring before you build it.
+      security:
+        - operator: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - shards
+                - positions
+              properties:
+                shards:
+                  type: array
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 50
+                  minItems: 1
+                  maxItems: 16
+                  uniqueItems: true
+                positions:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/Position"
+                  minItems: 1
+                  maxItems: 1000
+              additionalProperties: false
+      responses:
+        "200":
+          description: One line for each position, in the same order
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - assignments
+                properties:
+                  assignments:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - cell
+                        - shard
+                      properties:
+                        cell:
+                          type: string
+                          description: "Your own format: H3, geohash, …"
+                        shard:
+                          type: string
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/drivers/{driver_id}:
+    parameters:
+      - $ref: "#/components/parameters/DriverId"
+    get:
+      tags:
+        - operations
+      operationId: locateDriver
+      summary: Where is this driver, and who knows it?
+      description: Reads from the shard, and from no cache.
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: The last report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverLocation"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          description: "`not_found`: no report within `LOCATION_TTL_SECONDS`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: "`locations_unavailable`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/invariants:
+    get:
+      tags:
+        - operations
+      operationId: getInvariants
+      summary: Things that must be 0, always
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: Counted in PostgreSQL, in one statement
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Invariants"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters:
+    get:
+      tags:
+        - operations
+      operationId: listDeadLetters
+      summary: Messages that nobody could process, newest first
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DeadLetter"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    operator:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `OPERATOR_KEY_SHA256`
+  headers:
+    RetryAfter:
+      description: Seconds to wait
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: "`Bearer`"
+      required: true
+      schema:
+        type: string
+    Replayed:
+      description: "`true` if this answer was saved for the same key before"
+      schema:
+        type: string
+        enum:
+          - "true"
+  parameters:
+    RideId:
+      name: ride_id
+      in: path
+      required: true
+      schema:
+        type: string
+    OfferId:
+      name: offer_id
+      in: path
+      required: true
+      schema:
+        type: string
+    DriverId:
+      name: driver_id
+      in: path
+      required: true
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      description: "`next_cursor` of the page before"
+      schema:
+        type: string
+    Ticket:
+      name: ticket
+      in: query
+      required: true
+      description: From `POST /stream/tickets`
+      schema:
+        type: string
+    Lat:
+      name: lat
+      in: query
+      required: true
+      schema:
+        type: number
+        minimum: -85
+        maximum: 85
+    Lng:
+      name: lng
+      in: query
+      required: true
+      schema:
+        type: number
+        minimum: -180
+        maximum: 180
+    Radius:
+      name: radius_m
+      in: query
+      schema:
+        type: integer
+        minimum: 100
+        maximum: 5000
+        default: 3000
+    VehicleClass:
+      name: vehicle_class
+      in: query
+      schema:
+        $ref: "#/components/schemas/VehicleClass"
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      description: Required here. See the baseline, section 2
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. No credentials, or wrong ones"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticate"
+    Forbidden:
+      description: "`forbidden`. The wrong role"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: "`not_found`. It does not exist, or it belongs to somebody else"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413),
+        `unsupported_media_type` (415) or `rate_limited` (429)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        code:
+          type: string
+          description: Stable. Clients decide with this field
+        detail:
+          type: string
+        instance:
+          type: string
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - message
+            properties:
+              path:
+                type: string
+                examples:
+                  - pickup.lat
+              message:
+                type: string
+    Position:
+      type: object
+      required:
+        - lat
+        - lng
+      properties:
+        lat:
+          type: number
+          minimum: -85
+          maximum: 85
+        lng:
+          type: number
+          minimum: -180
+          maximum: 180
+      additionalProperties: false
+    Money:
+      type: object
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 0
+        currency:
+          const: EUR
+    VehicleClass:
+      type: string
+      enum:
+        - standard
+        - large
+    Vehicle:
+      type: object
+      required:
+        - plate
+        - model
+        - class
+      properties:
+        plate:
+          type: string
+          minLength: 1
+          maxLength: 15
+        model:
+          type: string
+          minLength: 1
+          maxLength: 60
+        class:
+          $ref: "#/components/schemas/VehicleClass"
+      additionalProperties: false
+    Driver:
+      type: object
+      required:
+        - id
+        - display_name
+        - vehicle
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        vehicle:
+          $ref: "#/components/schemas/Vehicle"
+    NearbyDriver:
+      type: object
+      required:
+        - position
+        - distance_m
+        - vehicle_class
+      properties:
+        position:
+          $ref: "#/components/schemas/Position"
+        distance_m:
+          type: integer
+          minimum: 0
+          description: Straight line, in steps of 100 m
+        vehicle_class:
+          $ref: "#/components/schemas/VehicleClass"
+    Quote:
+      type: object
+      required:
+        - id
+        - pickup
+        - destination
+        - vehicle_class
+        - distance_m
+        - duration_seconds
+        - surge_multiplier
+        - price
+        - expires_at
+      properties:
+        id:
+          type: string
+        pickup:
+          $ref: "#/components/schemas/Position"
+        destination:
+          $ref: "#/components/schemas/Position"
+        vehicle_class:
+          $ref: "#/components/schemas/VehicleClass"
+        distance_m:
+          type: integer
+          minimum: 0
+          description: The way of the car, not the straight line
+        duration_seconds:
+          type: integer
+          minimum: 0
+        surge_multiplier:
+          type: number
+          minimum: 1
+          maximum: 3
+        price:
+          $ref: "#/components/schemas/Money"
+        expires_at:
+          type: string
+          format: date-time
+    Ride:
+      type: object
+      required:
+        - id
+        - status
+        - version
+        - pickup
+        - destination
+        - vehicle_class
+        - price
+        - driver
+        - cancelled_by
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum:
+            - searching
+            - matched
+            - arrived
+            - in_progress
+            - completed
+            - cancelled
+            - no_driver
+        version:
+          type: integer
+          minimum: 1
+          description: Grows with every change. Of two copies of a ride, the higher one is newer
+        pickup:
+          $ref: "#/components/schemas/Position"
+        destination:
+          $ref: "#/components/schemas/Position"
+        vehicle_class:
+          $ref: "#/components/schemas/VehicleClass"
+        price:
+          $ref: "#/components/schemas/Money"
+        driver:
+          oneOf:
+            - $ref: "#/components/schemas/Driver"
+            - type: "null"
+          description: From `matched` on
+        cancelled_by:
+          type:
+            - string
+            - "null"
+          enum:
+            - rider
+            - null
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    Offer:
+      type: object
+      required:
+        - id
+        - ride_id
+        - status
+        - pickup
+        - destination
+        - distance_m
+        - price
+        - expires_at
+      properties:
+        id:
+          type: string
+        ride_id:
+          type: string
+        status:
+          type: string
+          enum:
+            - open
+            - accepted
+            - refused
+            - expired
+            - cancelled
+        pickup:
+          $ref: "#/components/schemas/Position"
+        destination:
+          $ref: "#/components/schemas/Position"
+        distance_m:
+          type: integer
+          minimum: 0
+          description: Straight line, in steps of 100 m
+        price:
+          $ref: "#/components/schemas/Money"
+        expires_at:
+          type: string
+          format: date-time
+    Receipt:
+      type: object
+      required:
+        - id
+        - ride_id
+        - type
+        - amount
+        - created_at
+      properties:
+        id:
+          type: string
+        ride_id:
+          type: string
+        type:
+          type: string
+          enum:
+            - ride
+            - cancellation_fee
+        amount:
+          $ref: "#/components/schemas/Money"
+        created_at:
+          type: string
+          format: date-time
+    DriverLocation:
+      type: object
+      required:
+        - driver_id
+        - position
+        - cell
+        - shard
+        - recorded_at
+        - received_at
+        - available
+      properties:
+        driver_id:
+          type: string
+        position:
+          $ref: "#/components/schemas/Position"
+        cell:
+          type: string
+        shard:
+          type: string
+        recorded_at:
+          type: string
+          format: date-time
+          description: From the phone
+        received_at:
+          type: string
+          format: date-time
+          description: From our clock
+        available:
+          type: boolean
+          description: No open offer, and not on a ride
+    Invariants:
+      type: object
+      required:
+        - rides_with_two_drivers
+        - drivers_with_two_rides
+        - drivers_with_two_open_offers
+        - rides_searching_too_long
+      properties:
+        rides_with_two_drivers:
+          type: integer
+          minimum: 0
+        drivers_with_two_rides:
+          type: integer
+          minimum: 0
+        drivers_with_two_open_offers:
+          type: integer
+          minimum: 0
+        rides_searching_too_long:
+          type: integer
+          minimum: 0
+          description: Longer than `SEARCH_SECONDS` and 10 more
+    DeadLetter:
+      type: object
+      required:
+        - id
+        - topic
+        - partition
+        - offset
+        - consumer
+        - error
+        - died_at
+      properties:
+        id:
+          type: string
+        topic:
+          type: string
+        partition:
+          type: integer
+          minimum: 0
+        offset:
+          type: integer
+          minimum: 0
+        consumer:
+          type: string
+        error:
+          type: string
+        died_at:
+          type: string
+          format: date-time

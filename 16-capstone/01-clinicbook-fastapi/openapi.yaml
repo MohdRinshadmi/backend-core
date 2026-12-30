@@ -1,0 +1,841 @@
+openapi: 3.1.0
+info:
+  title: ClinicBook API
+  version: 1.0.0
+  summary: Book, move and cancel doctor appointments.
+  description: |
+    The contract for capstone project 01. Conventions shared by all projects (errors, pagination, idempotency,
+    request IDs, security headers) are described in `16-capstone/BASELINE.md`, section 2.
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8000
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: auth
+    description: Accounts, access tokens and refresh tokens
+  - name: clinics
+    description: Clinics, staff and doctors
+  - name: schedules
+    description: Opening hours and free slots
+  - name: appointments
+    description: Booking, moving and cancelling
+security:
+  - bearer: []
+
+paths:
+  /healthz:
+    get:
+      tags: [operations]
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: { const: ok }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /readyz:
+    get:
+      tags: [operations]
+      operationId: getReadiness
+      summary: Readiness. Checks PostgreSQL and Redis.
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema: { type: object }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /version:
+    get:
+      tags: [operations]
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [version, revision]
+                properties:
+                  version: { type: string }
+                  revision: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: getMetrics
+      summary: Prometheus metrics. May listen on a separate port.
+      security: []
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: Create a patient account
+      description: Always creates the role `patient`. Staff accounts are created with `POST /clinics/{clinic_id}/staff`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Account created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "409":
+          description: "`email_taken`. Email addresses are compared without regard to case."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Exchange email and password for tokens
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Tokens" }
+        "401":
+          description: "`invalid_credentials`. The same answer for an unknown email and for a wrong password."
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429":
+          description: "`too_many_attempts`. 5 failed logins for one account, or 100 from one IP address, within the window (15 min)."
+          headers:
+            Retry-After: { $ref: "#/components/headers/RetryAfter" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refresh
+      summary: Exchange a refresh token for new tokens
+      description: |
+        Each refresh token works once. Using it again revokes every token that descends from the same login,
+        including the newest one. There is no grace period.
+      security:
+        - refreshCookie: []
+      responses:
+        "200": { $ref: "#/components/responses/Tokens" }
+        "401":
+          description: "`invalid_refresh_token`. Missing, unknown, expired, already used or revoked."
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Revoke every refresh token of this login
+      description: The access token stays valid until it expires (at most 5 min).
+      responses:
+        "204": { description: Logged out }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /me:
+    get:
+      tags: [auth]
+      operationId: getMe
+      summary: The signed-in user
+      responses:
+        "200":
+          description: The user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /clinics:
+    get:
+      tags: [clinics]
+      operationId: listClinics
+      summary: All clinics
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of clinics
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Clinic" } }
+                  next_cursor: { type: [string, "null"] }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [clinics]
+      operationId: createClinic
+      summary: "Create a clinic. Role: admin."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ClinicRequest" }
+      responses:
+        "201":
+          description: Clinic created
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Clinic" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /clinics/{clinic_id}:
+    parameters:
+      - $ref: "#/components/parameters/ClinicId"
+    get:
+      tags: [clinics]
+      operationId: getClinic
+      summary: One clinic
+      security: []
+      responses:
+        "200":
+          description: The clinic
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Clinic" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /clinics/{clinic_id}/staff:
+    parameters:
+      - $ref: "#/components/parameters/ClinicId"
+    post:
+      tags: [clinics]
+      operationId: createStaff
+      summary: "Create a doctor or receptionist. Role: admin."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffRequest" }
+      responses:
+        "201":
+          description: Account created. For a doctor, the user ID is also the doctor ID.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`email_taken`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /doctors:
+    get:
+      tags: [clinics]
+      operationId: listDoctors
+      summary: Doctors, optionally of one clinic or specialty
+      security: []
+      parameters:
+        - name: clinic_id
+          in: query
+          schema: { type: string }
+        - name: specialty
+          in: query
+          schema: { type: string, maxLength: 80 }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of doctors
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Doctor" } }
+                  next_cursor: { type: [string, "null"] }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /doctors/{doctor_id}/schedule:
+    parameters:
+      - $ref: "#/components/parameters/DoctorId"
+    get:
+      tags: [schedules]
+      operationId: getSchedule
+      summary: Weekly opening hours of a doctor
+      security: []
+      responses:
+        "200":
+          description: The schedule
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Schedule" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    put:
+      tags: [schedules]
+      operationId: putSchedule
+      summary: "Replace the weekly opening hours. Roles: the doctor, a receptionist of the clinic, admin."
+      description: Existing appointments stay as they are, even if they no longer fit the new schedule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ScheduleRequest" }
+      responses:
+        "200":
+          description: The new schedule
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Schedule" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /doctors/{doctor_id}/slots:
+    parameters:
+      - $ref: "#/components/parameters/DoctorId"
+    get:
+      tags: [schedules]
+      operationId: listSlots
+      summary: Free slots in the future, ordered by start
+      description: |
+        `from` and `to` are dates in the clinic's time zone, both included. Slots that are taken, overlap an
+        existing appointment, or have already started are left out.
+      security: []
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          required: true
+          description: At most 31 days in one request, and at most 400 days from today.
+          schema: { type: string, format: date }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of free slots
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Slot" } }
+                  next_cursor: { type: [string, "null"] }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /appointments:
+    get:
+      tags: [appointments]
+      operationId: listAppointments
+      summary: Appointments the caller may see
+      description: |
+        Patients see their own, doctors see theirs, receptionists see those of their clinic, admins see all.
+        A cursor is valid only for the filters and the sort order that produced it.
+      parameters:
+        - name: doctor_id
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/AppointmentStatus" }
+        - name: starts_from
+          in: query
+          description: Included
+          schema: { type: string, format: date-time }
+        - name: starts_before
+          in: query
+          description: Excluded
+          schema: { type: string, format: date-time }
+        - name: sort
+          in: query
+          description: "Any other field gives `422` with code `unsupported_sort`"
+          schema: { type: string, enum: [starts_at, "-starts_at"], default: starts_at }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of appointments
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Appointment" } }
+                  next_cursor: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [appointments]
+      operationId: bookAppointment
+      summary: "Book a free slot. Roles: patient, receptionist of the clinic, admin."
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BookingRequest" }
+      responses:
+        "201":
+          description: Booked
+          headers:
+            Location: { $ref: "#/components/headers/Location" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Appointment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/BookingConflict" }
+        "422": { $ref: "#/components/responses/BookingRejected" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /appointments/{appointment_id}:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentId"
+    get:
+      tags: [appointments]
+      operationId: getAppointment
+      summary: One appointment
+      responses:
+        "200":
+          description: The appointment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Appointment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /appointments/{appointment_id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentId"
+    post:
+      tags: [appointments]
+      operationId: cancelAppointment
+      summary: Cancel an appointment and free its slot
+      description: Allowed for everybody who may see the appointment. Takes no body.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Cancelled
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Appointment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotChangeable" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+  /appointments/{appointment_id}/reschedule:
+    parameters:
+      - $ref: "#/components/parameters/AppointmentId"
+    post:
+      tags: [appointments]
+      operationId: rescheduleAppointment
+      summary: Move an appointment to another free slot of the same doctor
+      description: Atomic. If the new slot is taken, the appointment keeps its old slot.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [starts_at]
+              properties:
+                starts_at: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Moved
+          headers:
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Appointment" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/BookingConflict" }
+        "422": { $ref: "#/components/responses/BookingRejected" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token, valid for 5 min
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: refresh_token
+      description: "`HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh`. An opaque random string, valid once."
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      description: The `next_cursor` of the previous page. Opaque. An invalid one gives `422` with code `invalid_cursor`.
+      schema: { type: string }
+    ClinicId:
+      name: clinic_id
+      in: path
+      required: true
+      schema: { type: string }
+    DoctorId:
+      name: doctor_id
+      in: path
+      required: true
+      schema: { type: string }
+    AppointmentId:
+      name: appointment_id
+      in: path
+      required: true
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: |
+        Scoped to the caller and kept for 24 h. Only successful responses are stored, so a request that failed
+        (for example with `slot_taken`) may be tried again with the same key.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+
+  headers:
+    Location:
+      description: Path or URL of the new resource
+      schema: { type: string }
+    IdempotentReplayed:
+      description: "`true` when this is the stored response of an earlier request with the same key"
+      schema: { type: string, const: "true" }
+    WWWAuthenticate:
+      description: For example `Bearer`
+      schema: { type: string }
+    RetryAfter:
+      description: Seconds
+      schema: { type: integer, minimum: 0 }
+
+  responses:
+    Tokens:
+      description: A new access token in the body and a new refresh token in the cookie
+      headers:
+        Set-Cookie:
+          description: "`refresh_token=...; HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=2592000`"
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/TokenResponse" }
+    Unauthenticated:
+      description: "`unauthenticated`. The access token is missing, invalid or expired."
+      headers:
+        WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: "`forbidden`. The role or clinic of the caller does not allow this."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: "`not_found`. It does not exist, or the caller may not know that it exists."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `unsupported_sort`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    BookingConflict:
+      description: |
+        One of these codes:
+        - `slot_taken`: the time overlaps a booked appointment of this doctor
+        - `already_cancelled`: a cancelled appointment cannot be moved
+        - `appointment_started`: the appointment is in the past and cannot be moved
+        - `idempotency_request_in_progress`: the first request with this key is still running. Instead, the server may wait and replay its response
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    BookingRejected:
+      description: |
+        One of these codes:
+        - `slot_not_offered`: the time is not a slot in the doctor's schedule, lies in the past, or is more than 400 days ahead
+        - `idempotency_key_reused`: the key belongs to a different request
+        - `validation_failed`: with every invalid field in `errors`
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotChangeable:
+      description: "`already_cancelled`, `appointment_started` or `idempotency_request_in_progress`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Unavailable:
+      description: "`not_ready`"
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Problem:
+      description: "Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413, over 64 KB) or `unsupported_media_type` (415)"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string }
+        detail: { type: string }
+        instance: { type: string }
+        request_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [path, code, message]
+            properties:
+              path: { type: string, examples: ["weekly[0].end_time"] }
+              code: { type: string }
+              message: { type: string }
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, full_name]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 12, maxLength: 128 }
+        full_name: { type: string, minLength: 1, maxLength: 200 }
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 254 }
+        password: { type: string, maxLength: 128 }
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, token_type, expires_in]
+      properties:
+        access_token: { type: string }
+        token_type: { const: Bearer }
+        expires_in: { type: integer, description: Seconds, examples: [300] }
+    Role:
+      type: string
+      enum: [patient, doctor, receptionist, admin]
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, email, full_name, role, clinic_id, created_at]
+      properties:
+        id: { type: string }
+        email: { type: string }
+        full_name: { type: string }
+        role: { $ref: "#/components/schemas/Role" }
+        clinic_id: { type: [string, "null"], description: Only set for staff }
+        created_at: { type: string, format: date-time }
+    ClinicRequest:
+      type: object
+      additionalProperties: false
+      required: [name, time_zone]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        time_zone: { type: string, description: An IANA name. Offsets such as `+01:00` are refused., examples: [Europe/Berlin] }
+    Clinic:
+      type: object
+      additionalProperties: false
+      required: [id, name, time_zone, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        time_zone: { type: string }
+        created_at: { type: string, format: date-time }
+    StaffRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password, full_name, role]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 12, maxLength: 128 }
+        full_name: { type: string, minLength: 1, maxLength: 200 }
+        role: { type: string, enum: [doctor, receptionist] }
+        specialty: { type: string, minLength: 1, maxLength: 80, description: Required for doctors and refused for receptionists }
+    Doctor:
+      type: object
+      additionalProperties: false
+      required: [id, clinic_id, full_name, specialty]
+      properties:
+        id: { type: string }
+        clinic_id: { type: string }
+        full_name: { type: string }
+        specialty: { type: string }
+    ScheduleRequest:
+      type: object
+      additionalProperties: false
+      required: [slot_minutes, weekly]
+      properties:
+        slot_minutes: { type: integer, minimum: 5, maximum: 120 }
+        weekly:
+          type: array
+          maxItems: 50
+          description: Windows on the same weekday must not overlap. An empty list means no opening hours.
+          items: { $ref: "#/components/schemas/Window" }
+    Window:
+      type: object
+      additionalProperties: false
+      required: [weekday, start_time, end_time]
+      properties:
+        weekday: { type: integer, minimum: 1, maximum: 7, description: "1 is Monday, 7 is Sunday" }
+        start_time: { type: string, pattern: "^([01]\\d|2[0-3]):[0-5]\\d$", description: Local time at the clinic }
+        end_time:
+          type: string
+          pattern: "^(([01]\\d|2[0-3]):[0-5]\\d|24:00)$"
+          description: Local time at the clinic, after `start_time`. `24:00` is the end of the day.
+    Schedule:
+      type: object
+      additionalProperties: false
+      required: [doctor_id, slot_minutes, weekly, updated_at]
+      properties:
+        doctor_id: { type: string }
+        slot_minutes: { type: integer }
+        weekly: { type: array, items: { $ref: "#/components/schemas/Window" } }
+        updated_at: { type: string, format: date-time }
+    Slot:
+      type: object
+      additionalProperties: false
+      required: [starts_at, ends_at, local_start, time_zone]
+      properties:
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        local_start: { $ref: "#/components/schemas/LocalDateTime" }
+        time_zone: { type: string }
+    LocalDateTime:
+      type: string
+      pattern: "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$"
+      description: Wall-clock time at the clinic, without an offset
+      examples: ["2027-03-29T09:00:00"]
+    BookingRequest:
+      type: object
+      additionalProperties: false
+      required: [doctor_id, starts_at]
+      properties:
+        doctor_id: { type: string }
+        starts_at: { type: string, format: date-time, description: With an offset or `Z`. A time without an offset gives `422`. }
+        reason: { type: string, maxLength: 500 }
+        patient_id: { type: string, description: Required for receptionists and admins. A patient who sends it gets `403`. }
+    AppointmentStatus:
+      type: string
+      enum: [booked, cancelled]
+    Appointment:
+      type: object
+      additionalProperties: false
+      required: [id, clinic_id, doctor_id, patient_id, starts_at, ends_at, local_start, time_zone, status, reason, reminders, created_at, updated_at]
+      properties:
+        id: { type: string }
+        clinic_id: { type: string }
+        doctor_id: { type: string }
+        patient_id: { type: string }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        local_start: { $ref: "#/components/schemas/LocalDateTime" }
+        time_zone: { type: string }
+        status: { $ref: "#/components/schemas/AppointmentStatus" }
+        reason: { type: [string, "null"] }
+        reminders:
+          type: array
+          description: The reminders for the current start time, the longest lead first
+          items: { $ref: "#/components/schemas/Reminder" }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    Reminder:
+      type: object
+      additionalProperties: false
+      required: [lead_seconds, due_at, status]
+      properties:
+        lead_seconds: { type: integer, enum: [86400, 7200] }
+        due_at: { type: string, format: date-time, description: "`starts_at` minus `lead_seconds`" }
+        status:
+          type: string
+          enum: [pending, sent, skipped, cancelled]
+          description: "`skipped`: the due time had already passed when the slot was booked"

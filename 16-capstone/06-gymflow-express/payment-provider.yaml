@@ -1,0 +1,91 @@
+openapi: 3.1.0
+info:
+  title: FakePay
+  version: 1.0.0
+  summary: The payment provider that GymFlow calls. It does not exist.
+  description: |
+    You do not build this for production. The acceptance tests play this role, and for your own development you write a
+    small fake with the same contract (milestone M3).
+
+    The member has given their card to FakePay once, on a page of FakePay. Your service only gets a token, and can charge it
+    again and again without the member (`payment_method`).
+
+    When a payment is decided, usually within seconds, FakePay sends a signed event to `POST /webhooks/payments` of your service. It sends it
+    again until it gets a `2xx`, sometimes also after that, and it does not promise any order.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:18106
+    description: PAYMENT_PROVIDER_URL
+tags:
+  - name: payments
+    description: Creating and reading payments
+security:
+  - bearer: []
+paths:
+  /v1/payments:
+    post:
+      tags: [payments]
+      operationId: createPayment
+      summary: Create a payment
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: The same key always gives the same payment
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_minor, currency, reference, payment_method]
+              properties:
+                amount_minor: { type: integer }
+                currency: { type: string }
+                reference: { type: string, description: Your own ID for this attempt. It comes back in every event. }
+                payment_method: { type: string, description: The token of the card }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "4XX": { description: "Refused, for example a token that does not exist. No payment was created. Treat it like `payment.failed`, with `code` as the failure code." }
+        "5XX": { description: "A problem at FakePay. The payment may or may not exist. Try again with the same key." }
+  /v1/payments/{payment_id}:
+    parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [payments]
+      operationId: getPayment
+      summary: Current state of a payment
+      responses:
+        "200":
+          description: The payment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "4XX": { description: Unknown payment or wrong API key }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: PAYMENT_API_KEY
+  schemas:
+    Payment:
+      type: object
+      required: [id, status, failure_code, amount_minor, currency, reference]
+      properties:
+        id: { type: string, examples: [pay_123] }
+        status: { type: string, enum: [pending, succeeded, failed, refunded] }
+        failure_code: { type: [string, "null"], examples: [insufficient_funds, card_expired, card_declined] }
+        amount_minor: { type: integer }
+        currency: { type: string }
+        reference: { type: string }

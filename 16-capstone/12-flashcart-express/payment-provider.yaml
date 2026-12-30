@@ -1,0 +1,166 @@
+openapi: 3.1.0
+info:
+  title: FakePay Direct
+  version: 1.0.0
+  summary: The provider of payments that FlashCart calls. It does not exist.
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    You do not build this for production. The acceptance tests play this role, and for your own development you write a small fake with the
+    same contract (milestone M4).
+
+
+    This one decides at once: the answer to `POST /v1/payments` says whether the money was taken. There are no webhooks.
+
+
+    It has bad days. It is slow, it answers `500`, or it closes the connection. In all of these cases, **the money may have been taken**.
+    You find out with the same key, or with `GET /v1/payments?reference=`.
+servers:
+  - url: http://localhost:18112
+    description: PAYMENT_PROVIDER_URL
+tags:
+  - name: payments
+    description: Taking money, and giving it back
+security:
+  - bearer: []
+paths:
+  /v1/payments:
+    post:
+      tags:
+        - payments
+      operationId: createPayment
+      summary: Take money
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: The same key always gives the same payment, and takes the money once
+          schema:
+            type: string
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - amount_minor
+                - currency
+                - reference
+                - payment_method
+              properties:
+                amount_minor:
+                  type: integer
+                currency:
+                  type: string
+                reference:
+                  type: string
+                  description: The ID of your order
+                payment_method:
+                  type: string
+                  description: The token of the card
+      responses:
+        "201":
+          description: Decided. Look at `status`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        "429":
+          description: Too fast. No money was taken. With `Retry-After`
+        4XX:
+          description: Your mistake. No money was taken. Do not try again
+        5XX:
+          description: The payment may or may not exist
+    get:
+      tags:
+        - payments
+      operationId: findPayments
+      summary: What happened to an order?
+      parameters:
+        - name: reference
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: All payments with this reference. Often none or one
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Payment"
+        4XX:
+          description: Wrong API key
+  /v1/payments/{payment_id}/refunds:
+    parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      tags:
+        - payments
+      operationId: refundPayment
+      summary: Give all of the money back
+      description: Can be repeated. The second time changes nothing and gives the same answer.
+      responses:
+        "200":
+          description: Refunded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Payment"
+        4XX:
+          description: Unknown payment, or a declined one
+        5XX:
+          description: Try again
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: PAYMENT_API_KEY
+  schemas:
+    Payment:
+      type: object
+      required:
+        - id
+        - status
+        - decline_code
+        - amount_minor
+        - currency
+        - reference
+      properties:
+        id:
+          type: string
+          examples:
+            - pay_123
+        status:
+          type: string
+          enum:
+            - succeeded
+            - declined
+            - refunded
+        decline_code:
+          type:
+            - string
+            - "null"
+          examples:
+            - insufficient_funds
+        amount_minor:
+          type: integer
+        currency:
+          type: string
+        reference:
+          type: string

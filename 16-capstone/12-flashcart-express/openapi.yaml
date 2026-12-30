@@ -1,0 +1,1190 @@
+openapi: 3.1.0
+info:
+  title: FlashCart API
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    A shop that sells very few things to very many people. The rules for errors, pagination and idempotency are in the
+    [baseline](../BASELINE.md). This is the contract of the gateway. The other services cannot be reached from outside. The messages between
+    them are in [asyncapi.yaml](asyncapi.yaml), and the provider of payments is in [payment-provider.yaml](payment-provider.yaml).
+
+
+    **Tokens.** Customers have an account in the identity service of the shop, which already exists. FlashCart only has its public keys
+    (`AUTH_JWKS`). A token is a JWT with `alg: ES256`, `iss` = `AUTH_ISSUER`, `aud` = `flashcart`, `sub` = the ID of the customer, and
+    `exp`. Nothing else is accepted.
+
+
+    **The way of a customer**
+
+
+    1. `GET /sales/{sale_id}` until it is `live`.
+
+    2. `POST /sales/{sale_id}/tickets`, and wait until the ticket is `admitted`.
+
+    3. `POST /orders` within `ADMISSION_SECONDS`. The answer comes when the goods are reserved.
+
+    4. `GET /orders/{order_id}` until it is `confirmed` or `cancelled`.
+
+
+    **What is promised**
+
+
+    * Never more is sold than there is. Also not after a crash, and not if Redis forgets everything.
+
+    * Nobody pays for a cancelled order. If the provider takes the money too late, it is given back.
+
+    * Nobody pays twice.
+
+    * A reservation that is not paid until `expires_at` goes back to the shelf.
+
+
+    **Limits.** 16 KB for a body. `RATE_LIMIT_PER_SECOND` requests for each customer and second, and `RATE_LIMIT_ANONYMOUS_PER_SECOND` for
+    each address without a token.
+
+
+    **Order of checks.** Load (`503 overloaded`), body size (`413`), token (`401`), rate (`429`), broken JSON and a missing key (`400`),
+    input (`422`), existence (`404`), ticket (`403`), payments (`503 payments_unavailable`), state of the sale, limit and stock (`409`).
+servers:
+  - url: http://localhost:8080
+    description: The gateway in the kind cluster
+tags:
+  - name: operations
+    description: Health, products, sales and repair
+  - name: shop
+    description: What everybody can see
+  - name: waiting room
+    description: One after the other
+  - name: orders
+    description: Buying
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness of the gateway
+      description: "The gateway is ready when it has its keys and its configuration. It does not ask the services behind it: if one of them is
+        away, the others still work."
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        "503":
+          description: "`not_ready`, also while the gateway is stopping"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit of the running gateway
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - revision
+                properties:
+                  version:
+                    type: string
+                  revision:
+                    type: string
+                    description: Git commit
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. Not reachable from outside of the cluster.
+      security: []
+      description: Every service has this route. Prometheus reads it inside of the cluster. The gateway answers `404`.
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /products:
+    get:
+      tags:
+        - shop
+      operationId: listProducts
+      summary: The catalogue, newest first
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Product"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /products/{product_id}:
+    parameters:
+      - $ref: "#/components/parameters/ProductId"
+    get:
+      tags:
+        - shop
+      operationId: getProduct
+      summary: One product
+      security: []
+      responses:
+        "200":
+          description: The product
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /sales/{sale_id}:
+    parameters:
+      - $ref: "#/components/parameters/SaleId"
+    get:
+      tags:
+        - shop
+      operationId: getSale
+      summary: One sale, and whether something is left
+      description: "The most popular address of the shop: everybody presses F5. The answer may be up to one second old."
+      security: []
+      responses:
+        "200":
+          description: The sale
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sale"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /sales/{sale_id}/tickets:
+    parameters:
+      - $ref: "#/components/parameters/SaleId"
+    post:
+      tags:
+        - waiting room
+      operationId: takeTicket
+      summary: Stand in line
+      description: >-
+        One ticket for each customer and sale. Whoever asks again gets the same ticket with `200`, and does not lose their place. If this
+        ticket is `expired`, there is a new one at the end of the line.
+
+
+        People are admitted in the order of their tickets, never more than `admissions_per_second`. A quiet minute is not saved up: after
+        it, still nobody is admitted faster.
+
+
+        If nobody is waiting, a ticket is `admitted` at once.
+      responses:
+        "200":
+          description: The ticket that this customer already has
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ticket"
+        "201":
+          description: A new ticket
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ticket"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`sale_not_live`: not started yet, or ended. `sold_out`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: "`waiting_room_full`: more than `waiting_room_size` people are waiting"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /tickets/{ticket_id}:
+    parameters:
+      - $ref: "#/components/parameters/TicketId"
+    get:
+      tags:
+        - waiting room
+      operationId: getTicket
+      summary: Is it my turn?
+      description: Only for the owner of the ticket. Clients ask again after `poll_after_seconds`, and not faster.
+      responses:
+        "200":
+          description: The ticket
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ticket"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /orders:
+    post:
+      tags:
+        - orders
+      operationId: createOrder
+      summary: Buy
+      description: |-
+        Reserves the goods, and answers. The payment happens afterwards: ask `GET /orders/{order_id}`.
+
+        * `202` means that the goods are held for this customer until `expires_at`.
+        * An order gets its whole quantity, or nothing. `sold_out` is only right if fewer pieces are left than the customer wants.
+        * While the provider of payments is known to be down, the answer is `payments_unavailable`, and nothing is reserved.
+        * `Idempotency-Key` is required.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OrderInput"
+      responses:
+        "202":
+          description: Reserved. The payment follows
+          headers:
+            Idempotent-Replayed:
+              $ref: "#/components/headers/Replayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "400":
+          description: "`idempotency_key_required`, or `malformed_json`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          description: "`not_admitted`: the ticket is still waiting, is over, belongs to somebody else or to another sale, or does not exist"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: "`not_found`: this sale does not exist"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: "`sold_out`, `limit_reached`: more than `limit_per_customer` with the customer's other orders, `sale_not_live`, or
+            `idempotency_request_in_progress`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: "`payments_unavailable`, or `overloaded`: the gateway refuses early, before anything has happened"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - orders
+      operationId: listOrders
+      summary: My orders, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Order"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /orders/{order_id}:
+    parameters:
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags:
+        - orders
+      operationId: getOrder
+      summary: One of my orders
+      responses:
+        "200":
+          description: The order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/products:
+    post:
+      tags:
+        - operations
+      operationId: createProduct
+      summary: Add a product
+      security:
+        - operator: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProductInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Product"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/sales:
+    post:
+      tags:
+        - operations
+      operationId: createSale
+      summary: Plan a sale
+      description: Its stock is separate from everything else in the warehouse. It never changes afterwards.
+      security:
+        - operator: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaleInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sale"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/sales/{sale_id}/stock:
+    parameters:
+      - $ref: "#/components/parameters/SaleId"
+    get:
+      tags:
+        - operations
+      operationId: getStock
+      summary: Where every single piece is
+      description: >-
+        `total = available + reserved + sold` is true in *every* answer, also during a sale. These numbers come from PostgreSQL.
+
+
+        `counter_available` is what the fast counter in Redis says. It may differ for a moment. When a sale is quiet, both are equal after
+        at most `RECONCILE_SECONDS`.
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: The stock
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Stock"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/orders/{order_id}/saga:
+    parameters:
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags:
+        - operations
+      operationId: getSaga
+      summary: What has happened to an order, step by step
+      security:
+        - operator: []
+      responses:
+        "200":
+          description: The saga
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Saga"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters:
+    get:
+      tags:
+        - operations
+      operationId: listDeadLetters
+      summary: Messages that no service could process, newest first
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DeadLetter"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters/{dead_letter_id}/replay:
+    parameters:
+      - $ref: "#/components/parameters/DeadLetterId"
+    post:
+      tags:
+        - operations
+      operationId: replayDeadLetter
+      summary: Send the message to its topic again
+      security:
+        - operator: []
+      responses:
+        "202":
+          description: Sent again
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeadLetter"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`already_replayed`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: A customer
+    operator:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `OPERATOR_KEY_SHA256`
+  headers:
+    RetryAfter:
+      description: Seconds to wait
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: "`Bearer`"
+      required: true
+      schema:
+        type: string
+    Replayed:
+      description: "`true` if this answer was saved for the same key before"
+      schema:
+        type: string
+        enum:
+          - "true"
+  parameters:
+    ProductId:
+      name: product_id
+      in: path
+      required: true
+      schema:
+        type: string
+    SaleId:
+      name: sale_id
+      in: path
+      required: true
+      schema:
+        type: string
+    TicketId:
+      name: ticket_id
+      in: path
+      required: true
+      schema:
+        type: string
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema:
+        type: string
+    DeadLetterId:
+      name: dead_letter_id
+      in: path
+      required: true
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      description: "`next_cursor` of the page before"
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      description: "Required here. A lost answer must never lead to a second order. See the baseline, section 2. Only an answer with `202` is
+        saved: after `409` or `503`, the same key may try again"
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. No credentials, or wrong ones"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticate"
+    NotFound:
+      description: "`not_found`. It does not exist, or it belongs to somebody else"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    RateLimited:
+      description: "`rate_limited`"
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413) or
+        `unsupported_media_type` (415)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - detail
+        - instance
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Stable and machine-readable
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - code
+              - message
+            properties:
+              path:
+                type: string
+                examples:
+                  - address.postal_code
+              code:
+                type: string
+              message:
+                type: string
+          description: Every invalid field. Only for `validation_failed`
+    Money:
+      type: object
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 1
+          maximum: 100000000
+        currency:
+          type: string
+          pattern: ^[A-Z]{3}$
+          examples:
+            - EUR
+      additionalProperties: false
+    ProductInput:
+      type: object
+      required:
+        - name
+        - description
+        - price
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 5000
+        price:
+          $ref: "#/components/schemas/Money"
+      additionalProperties: false
+    Product:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - price
+        - created_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        price:
+          $ref: "#/components/schemas/Money"
+        created_at:
+          type: string
+          format: date-time
+    SaleInput:
+      type: object
+      required:
+        - product_id
+        - price
+        - quantity
+        - limit_per_customer
+        - admissions_per_second
+        - waiting_room_size
+        - starts_at
+        - ends_at
+      properties:
+        product_id:
+          type: string
+        price:
+          $ref: "#/components/schemas/Money"
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        limit_per_customer:
+          type: integer
+          minimum: 1
+          maximum: 10
+        admissions_per_second:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        waiting_room_size:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+          description: After `starts_at`
+      additionalProperties: false
+    Sale:
+      type: object
+      required:
+        - id
+        - product_id
+        - product_name
+        - price
+        - limit_per_customer
+        - starts_at
+        - ends_at
+        - status
+      properties:
+        id:
+          type: string
+        product_id:
+          type: string
+        product_name:
+          type: string
+        price:
+          $ref: "#/components/schemas/Money"
+        limit_per_customer:
+          type: integer
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum:
+            - upcoming
+            - live
+            - sold_out
+            - ended
+          description: "`sold_out` can become `live` again, when the time of a reservation is over"
+    Ticket:
+      type: object
+      required:
+        - id
+        - sale_id
+        - status
+        - position
+        - estimated_wait_seconds
+        - poll_after_seconds
+        - admitted_until
+      properties:
+        id:
+          type: string
+        sale_id:
+          type: string
+        status:
+          type: string
+          enum:
+            - waiting
+            - admitted
+            - expired
+        position:
+          type: integer
+          minimum: 0
+          description: People in front, about. 0 if admitted or expired
+        estimated_wait_seconds:
+          type: integer
+          minimum: 0
+        poll_after_seconds:
+          type: integer
+          minimum: 1
+        admitted_until:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: Until then, this customer may send orders. `null` while waiting
+    Address:
+      type: object
+      required:
+        - name
+        - street
+        - postal_code
+        - city
+        - country
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        street:
+          type: string
+          minLength: 1
+          maxLength: 200
+        postal_code:
+          type: string
+          minLength: 1
+          maxLength: 20
+        city:
+          type: string
+          minLength: 1
+          maxLength: 100
+        country:
+          type: string
+          pattern: ^[A-Z]{2}$
+          examples:
+            - DE
+      additionalProperties: false
+    OrderInput:
+      type: object
+      required:
+        - sale_id
+        - ticket_id
+        - quantity
+        - payment_method
+        - address
+      properties:
+        sale_id:
+          type: string
+        ticket_id:
+          type: string
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 10
+        payment_method:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: The token of a card, from the provider of payments. Never a card number
+        address:
+          $ref: "#/components/schemas/Address"
+      additionalProperties: false
+    Order:
+      type: object
+      required:
+        - id
+        - sale_id
+        - product_name
+        - quantity
+        - total
+        - status
+        - cancelled_reason
+        - expires_at
+        - shipment
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        sale_id:
+          type: string
+        product_name:
+          type: string
+        quantity:
+          type: integer
+        total:
+          $ref: "#/components/schemas/Money"
+        status:
+          type: string
+          enum:
+            - pending
+            - confirmed
+            - cancelled
+          description: "`pending`: reserved, and not paid yet. The other two are final"
+        cancelled_reason:
+          type:
+            - string
+            - "null"
+          enum:
+            - payment_declined
+            - payment_timeout
+            - null
+        expires_at:
+          type: string
+          format: date-time
+          description: If the payment is not decided until then, the order is cancelled
+        shipment:
+          oneOf:
+            - $ref: "#/components/schemas/Shipment"
+            - type: "null"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    Shipment:
+      type: object
+      required:
+        - tracking_code
+        - created_at
+      properties:
+        tracking_code:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    Stock:
+      type: object
+      required:
+        - sale_id
+        - total
+        - available
+        - reserved
+        - sold
+        - counter_available
+      properties:
+        sale_id:
+          type: string
+        total:
+          type: integer
+          minimum: 0
+        available:
+          type: integer
+          minimum: 0
+        reserved:
+          type: integer
+          minimum: 0
+          description: In pending orders
+        sold:
+          type: integer
+          minimum: 0
+          description: In confirmed orders
+        counter_available:
+          type: integer
+          minimum: 0
+    Saga:
+      type: object
+      required:
+        - order_id
+        - state
+        - steps
+        - deadline_at
+      properties:
+        order_id:
+          type: string
+        state:
+          type: string
+          enum:
+            - running
+            - compensating
+            - done
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/SagaStep"
+          description: In the order in which they began
+        deadline_at:
+          type: string
+          format: date-time
+    SagaStep:
+      type: object
+      required:
+        - name
+        - status
+        - started_at
+        - finished_at
+        - error
+      properties:
+        name:
+          type: string
+          enum:
+            - reserve_stock
+            - charge_payment
+            - commit_stock
+            - create_shipment
+            - refund_payment
+            - release_stock
+        status:
+          type: string
+          enum:
+            - running
+            - done
+            - failed
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        error:
+          type:
+            - string
+            - "null"
+          description: For people. Without personal data
+    DeadLetter:
+      type: object
+      required:
+        - id
+        - topic
+        - partition
+        - offset
+        - consumer
+        - error
+        - died_at
+        - replayed_at
+      properties:
+        id:
+          type: string
+        topic:
+          type: string
+        partition:
+          type: integer
+          minimum: 0
+        offset:
+          type: integer
+          minimum: 0
+        consumer:
+          type: string
+          description: The service that gave up
+          examples:
+            - payments
+        error:
+          type: string
+          description: For people. Without the content of the message
+        died_at:
+          type: string
+          format: date-time
+        replayed_at:
+          type:
+            - string
+            - "null"
+          format: date-time

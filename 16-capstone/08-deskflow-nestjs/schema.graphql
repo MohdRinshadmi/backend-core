@@ -1,0 +1,164 @@
+"""
+The GraphQL contract for capstone project 08, served at POST /t/{tenant}/graphql.
+
+It only reads. Every change goes through the REST API in openapi.yaml.
+Everything here belongs to the tenant in the path. Things of other tenants do not exist.
+
+Names are in camelCase, because the Relay specification fixes names such as pageInfo and endCursor.
+
+Limits, checked before anything runs:
+
+* depth: at most 8. It is the number of objects that you enter one inside the other. `tickets { nodes { id } }` has depth 2.
+* cost: at most 1000. It is the largest number of tickets, comments, agents and requesters that the answer could contain.
+  A connection costs `first` times (1 + the objects inside one node). `edges`, `pageInfo`, `sla` and plain fields cost nothing.
+"""
+schema {
+  query: Query
+}
+
+"RFC 3339 in UTC, for example 2027-03-01T08:30:00Z"
+scalar DateTime
+
+type Query {
+  "The agent who asks"
+  me: Agent!
+  "null if it does not exist, or belongs to another tenant"
+  ticket(id: ID!): Ticket
+  "Newest first. `first` is between 1 and 100"
+  tickets(first: Int = 20, after: String, filter: TicketFilter): TicketConnection!
+  "In the order of their creation"
+  agents(first: Int = 20, after: String): AgentConnection!
+}
+
+input TicketFilter {
+  status: TicketStatus
+  priority: TicketPriority
+  assigneeId: ID
+}
+
+enum TicketStatus {
+  open
+  pending
+  solved
+}
+
+enum TicketPriority {
+  low
+  normal
+  high
+  urgent
+}
+
+type Ticket {
+  id: ID!
+  "Counts from 1 in each tenant"
+  number: Int!
+  "Plain text, not HTML"
+  subject: String!
+  status: TicketStatus!
+  priority: TicketPriority!
+  requester: Requester!
+  assignee: Agent
+  "Oldest first. `first` is between 1 and 100"
+  comments(first: Int = 20, after: String): CommentConnection!
+  sla: Sla!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+}
+
+"The customer who needs help. A customer has no account."
+type Requester {
+  name: String!
+  email: String!
+}
+
+type Comment {
+  id: ID!
+  "null if the requester wrote it"
+  author: Agent
+  visibility: CommentVisibility!
+  "Cleaned HTML, safe to show"
+  bodyHtml: String!
+  createdAt: DateTime!
+}
+
+enum CommentVisibility {
+  public
+  internal
+}
+
+type Agent {
+  id: ID!
+  displayName: String!
+  email: String!
+  role: AgentRole!
+  active: Boolean!
+  "Tickets that are assigned to this agent, newest first"
+  tickets(first: Int = 20, after: String): TicketConnection!
+}
+
+enum AgentRole {
+  admin
+  agent
+  viewer
+}
+
+type Sla {
+  firstResponse: SlaClock!
+  resolution: SlaClock!
+}
+
+type SlaClock {
+  targetSeconds: Int!
+  "null while the clock is paused"
+  dueAt: DateTime
+  state: SlaState!
+  completedAt: DateTime
+  breachedAt: DateTime
+}
+
+enum SlaState {
+  running
+  paused
+  met
+  breached
+}
+
+type PageInfo {
+  hasNextPage: Boolean!
+  endCursor: String
+}
+
+type TicketConnection {
+  edges: [TicketEdge!]!
+  "The same tickets as in `edges`, without the cursors"
+  nodes: [Ticket!]!
+  pageInfo: PageInfo!
+}
+
+type TicketEdge {
+  cursor: String!
+  node: Ticket!
+}
+
+type CommentConnection {
+  edges: [CommentEdge!]!
+  nodes: [Comment!]!
+  pageInfo: PageInfo!
+}
+
+type CommentEdge {
+  cursor: String!
+  node: Comment!
+}
+
+type AgentConnection {
+  edges: [AgentEdge!]!
+  nodes: [Agent!]!
+  pageInfo: PageInfo!
+}
+
+type AgentEdge {
+  cursor: String!
+  node: Agent!
+}

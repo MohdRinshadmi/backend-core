@@ -1,0 +1,1454 @@
+openapi: 3.1.0
+info:
+  title: AskDocs API
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    Search in the documents of a company. The rules for errors, pagination and idempotency are in the [baseline](../BASELINE.md). This is
+    the contract of the only service that can be reached from outside.
+
+
+    **Tokens** come from Keycloak. The API accepts a token only with the right issuer, signature, time, and `askdocs-api` in `aud`. The
+    token says *who* somebody is. What they may do is in the database of AskDocs, because a token lives longer than a right.
+
+
+    **Rights**
+
+
+    | | Owner of the space | Editor | Reader | Nobody |
+
+    |---|---|---|---|---|
+
+    | Read space, documents, syncs, and search | yes | yes | yes | `404` |
+
+    | Create, change, delete documents, set readers | yes | yes | `403` | `404` |
+
+    | Grants, sources, start a sync | yes | `403` | `403` | `404` |
+
+
+    * If somebody has several roles, the strongest one counts.
+
+    * A restricted document gives `404` to everybody who is not on its list, except to the owner of the space. An editor who is not on the
+    list cannot see it either.
+
+    * `403` has the code `not_allowed`.
+
+
+    **When does search know it?**
+
+
+    | Event | In search |
+
+    |---|---|
+
+    | A right is taken away, a document is restricted or deleted | At once: when the answer comes, nobody finds it any more |
+
+    | A new right, a new or changed document | Within 5 seconds for a document of one page |
+
+
+    **A wiki** is a feed: `GET` on its address gives `{"pages": [{"id", "title", "url", "updated_at"}], "next": "<address>" or null}`. `GET`
+    on the `url` of a page gives its text as `text/markdown`, `text/html` or `text/plain`.
+
+
+    * A page is read again only if its `updated_at` or its title has changed.
+
+    * A page that is no longer in the *complete* feed is deleted. If the feed breaks off, nothing is deleted.
+
+    * If more than half of the pages would disappear, the sync ends with `too_many_deletions`, unless it was confirmed.
+
+    * `429`, `5xx`, a broken connection and no answer within `HTTP_TIMEOUT_MS` are tried again after the times in `RETRY_DELAYS_MS`.
+    `Retry-After` is honoured up to 60 seconds. Other answers are final.
+
+
+    **Limits.** Documents take up to 1 MB of JSON, and every other route 64 KB.
+
+
+    **Order of checks.** Body size (`413`), token (`401`), broken JSON (`400`), input (`422`), existence (`404`), right (`403`), state
+    (`409`), load (`503`).
+servers:
+  - url: http://localhost:8080
+    description: The gateway of the kind cluster
+tags:
+  - name: operations
+    description: Health, version, metrics and repair
+  - name: people
+    description: Me and my groups
+  - name: spaces
+    description: Where documents live, and who may read them
+  - name: documents
+    description: Text and its versions
+  - name: sources
+    description: Wikis that are read regularly
+  - name: search
+    description: The reason for everything else
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness. Checks PostgreSQL only.
+      description: OpenSearch and the embedder are not checked. Without them, people can still read and write documents.
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+        "503":
+          description: "`not_ready`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - revision
+                properties:
+                  version:
+                    type: string
+                  revision:
+                    type: string
+                    description: Git commit
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. Not reachable from outside of the cluster.
+      security: []
+      description: Every service has this route. Prometheus reads it inside of the cluster. The gateway answers `404`.
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me:
+    get:
+      tags:
+        - people
+      operationId: getMe
+      summary: Who am I?
+      description: The first request of a person creates them in AskDocs.
+      responses:
+        "200":
+          description: Me, and my groups
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /groups:
+    post:
+      tags:
+        - people
+      operationId: createGroup
+      summary: Create a group. I own it, and I am not a member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+              additionalProperties: false
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Group"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /groups/{group_id}/members/{user_id}:
+    parameters:
+      - $ref: "#/components/parameters/GroupId"
+      - $ref: "#/components/parameters/UserId"
+    put:
+      tags:
+        - people
+      operationId: addMember
+      summary: Add somebody to my group
+      responses:
+        "204":
+          description: Is a member, now or before
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags:
+        - people
+      operationId: removeMember
+      summary: Remove somebody from my group
+      description: When the answer comes, this person finds nothing any more that only the group could read.
+      responses:
+        "204":
+          description: Is no member, now or before
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /spaces:
+    post:
+      tags:
+        - spaces
+      operationId: createSpace
+      summary: Create a space. I own it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+              additionalProperties: false
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Space"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - spaces
+      operationId: listSpaces
+      summary: Spaces that I can read, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Space"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /spaces/{space_id}:
+    parameters:
+      - $ref: "#/components/parameters/SpaceId"
+    get:
+      tags:
+        - spaces
+      operationId: getSpace
+      summary: One space
+      responses:
+        "200":
+          description: The space
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Space"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /spaces/{space_id}/grants:
+    parameters:
+      - $ref: "#/components/parameters/SpaceId"
+    get:
+      tags:
+        - spaces
+      operationId: getGrants
+      summary: Who may do what. For the owner
+      responses:
+        "200":
+          description: All grants
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Grants"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    put:
+      tags:
+        - spaces
+      operationId: setGrants
+      summary: Replace all grants. For the owner
+      description: What is taken away is gone when the answer comes, also in search. What is new appears in search within 5 seconds.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Grants"
+      responses:
+        "200":
+          description: All grants
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Grants"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /spaces/{space_id}/documents:
+    parameters:
+      - $ref: "#/components/parameters/SpaceId"
+    post:
+      tags:
+        - documents
+      operationId: createDocument
+      summary: Add a document
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DocumentInput"
+      responses:
+        "202":
+          description: Saved. It can be found when `status` is `searchable`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Document"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - documents
+      operationId: listDocuments
+      summary: Documents of a space that I can read, newest first
+      parameters:
+        - $ref: "#/components/parameters/StatusFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Document"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /documents/{document_id}:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      tags:
+        - documents
+      operationId: getDocument
+      summary: One document, without its text
+      responses:
+        "200":
+          description: The document
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Document"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    put:
+      tags:
+        - documents
+      operationId: updateDocument
+      summary: Replace title and text
+      description: Creates the next version. Until it is searchable, search finds the old one. A document from a source gives `409`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DocumentInput"
+      responses:
+        "202":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Document"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`managed_by_source`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags:
+        - documents
+      operationId: deleteDocument
+      summary: Delete a document
+      description: When the answer comes, nobody finds it any more.
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /documents/{document_id}/content:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      tags:
+        - documents
+      operationId: getContent
+      summary: The text as it was sent
+      responses:
+        "200":
+          description: The newest version
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Content"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /documents/{document_id}/readers:
+    parameters:
+      - $ref: "#/components/parameters/DocumentId"
+    put:
+      tags:
+        - documents
+      operationId: setReaders
+      summary: Restrict a document to some readers
+      description: "With `restricted: true`, only the owner of the space and these readers can read it, and also only if they can read the space.
+        With `false`, `readers` must be empty."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Readers"
+      responses:
+        "200":
+          description: The rule
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Readers"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /spaces/{space_id}/sources:
+    parameters:
+      - $ref: "#/components/parameters/SpaceId"
+    post:
+      tags:
+        - sources
+      operationId: createSource
+      summary: Connect a wiki
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+                - url
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                url:
+                  type: string
+                  format: uri
+                  maxLength: 2000
+                  description: Address of the feed. Its host must be in `SOURCE_HOSTS`
+              additionalProperties: false
+      responses:
+        "201":
+          description: Created. Nothing is read yet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Source"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /sources/{source_id}/syncs:
+    parameters:
+      - $ref: "#/components/parameters/SourceId"
+    post:
+      tags:
+        - sources
+      operationId: startSync
+      summary: Read the wiki now
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                confirm_deletions:
+                  type: boolean
+                  description: Allow that more than half of the pages disappear
+              additionalProperties: false
+      responses:
+        "202":
+          description: Started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sync"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`sync_running`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /syncs/{sync_id}:
+    parameters:
+      - $ref: "#/components/parameters/SyncId"
+    get:
+      tags:
+        - sources
+      operationId: getSync
+      summary: How far a sync is
+      responses:
+        "200":
+          description: The sync
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Sync"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /search:
+    post:
+      tags:
+        - search
+      operationId: search
+      summary: Find passages
+      description: >-
+        Returns at most one passage of each document, best document first. There is no second page: somebody who needs result 21 needs a
+        better question.
+
+
+        * `hybrid`: words and meaning together. If the embedder does not answer in time, the result comes from words alone, with `degraded:
+        true`.
+
+        * `keyword` and `semantic`: only one half. These are for measuring. `semantic` gives `503` without the embedder.
+
+        * The number of results that the caller may *not* see is never mentioned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query
+              properties:
+                query:
+                  type: string
+                  minLength: 1
+                  maxLength: 500
+                mode:
+                  type: string
+                  enum:
+                    - hybrid
+                    - keyword
+                    - semantic
+                  default: hybrid
+                space_ids:
+                  type: array
+                  items:
+                    type: string
+                  minItems: 1
+                  maxItems: 50
+                  description: Only in these spaces. One that the caller cannot read gives no results, and no error
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 20
+                  default: 10
+              additionalProperties: false
+      responses:
+        "200":
+          description: The results
+          headers:
+            Cache-Control:
+              required: true
+              description: "`private, no-store`"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResult"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`search_unavailable`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters:
+    get:
+      tags:
+        - operations
+      operationId: listDeadLetters
+      summary: Pages that could not be read, newest first
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/SyncFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DeadLetter"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters/{dead_letter_id}/replay:
+    parameters:
+      - $ref: "#/components/parameters/DeadLetterId"
+    post:
+      tags:
+        - operations
+      operationId: replayDeadLetter
+      summary: Try it again, with a fresh number of attempts
+      security:
+        - operator: []
+      responses:
+        "202":
+          description: It is in its queue again
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeadLetter"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`already_replayed`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: From Keycloak, with the audience `askdocs-api`
+    operator:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `OPERATOR_KEY_SHA256`
+  headers:
+    RetryAfter:
+      description: Seconds to wait
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: "`Bearer`"
+      required: true
+      schema:
+        type: string
+  parameters:
+    GroupId:
+      name: group_id
+      in: path
+      required: true
+      schema:
+        type: string
+    UserId:
+      name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+    SpaceId:
+      name: space_id
+      in: path
+      required: true
+      schema:
+        type: string
+    DocumentId:
+      name: document_id
+      in: path
+      required: true
+      schema:
+        type: string
+    SourceId:
+      name: source_id
+      in: path
+      required: true
+      schema:
+        type: string
+    SyncId:
+      name: sync_id
+      in: path
+      required: true
+      schema:
+        type: string
+    DeadLetterId:
+      name: dead_letter_id
+      in: path
+      required: true
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      description: "`next_cursor` of the page before"
+      schema:
+        type: string
+    StatusFilter:
+      name: status
+      in: query
+      schema:
+        type: string
+        enum:
+          - processing
+          - searchable
+          - failed
+    SyncFilter:
+      name: sync_id
+      in: query
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+      description: See the baseline, section 2
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. No credentials, or wrong ones"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticate"
+    Forbidden:
+      description: "`not_allowed`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: "`not_found`. It does not exist, or the caller may not know that it does"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`),
+        `idempotency_request_in_progress` (409), `payload_too_large` (413) or `unsupported_media_type` (415)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem details
+      required:
+        - type
+        - title
+        - status
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Stable and machine-readable
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - code
+              - message
+            properties:
+              path:
+                type: string
+                examples:
+                  - grants[1].id
+              code:
+                type: string
+              message:
+                type: string
+    Me:
+      type: object
+      required:
+        - id
+        - email
+        - display_name
+        - groups
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+        display_name:
+          type: string
+        groups:
+          type: array
+          items:
+            type: object
+            required:
+              - id
+              - name
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+    Group:
+      type: object
+      required:
+        - id
+        - name
+        - created_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    Space:
+      type: object
+      required:
+        - id
+        - name
+        - role
+        - created_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        role:
+          type: string
+          enum:
+            - owner
+            - editor
+            - reader
+          description: The role of the caller
+        created_at:
+          type: string
+          format: date-time
+    Grant:
+      type: object
+      required:
+        - type
+        - role
+      properties:
+        type:
+          type: string
+          enum:
+            - user
+            - group
+            - everyone
+        id:
+          type: string
+          description: Of the user or the group. Not allowed for `everyone`
+        role:
+          type: string
+          enum:
+            - reader
+            - editor
+      additionalProperties: false
+    Grants:
+      type: object
+      required:
+        - grants
+      properties:
+        grants:
+          type: array
+          items:
+            $ref: "#/components/schemas/Grant"
+          maxItems: 200
+          description: The owner is not in the list. Each user, each group and `everyone` at most once
+      additionalProperties: false
+    Reader:
+      type: object
+      required:
+        - type
+        - id
+      properties:
+        type:
+          type: string
+          enum:
+            - user
+            - group
+        id:
+          type: string
+      additionalProperties: false
+    Readers:
+      type: object
+      required:
+        - restricted
+        - readers
+      properties:
+        restricted:
+          type: boolean
+        readers:
+          type: array
+          items:
+            $ref: "#/components/schemas/Reader"
+          maxItems: 200
+      additionalProperties: false
+    DocumentInput:
+      type: object
+      required:
+        - title
+        - format
+        - content
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 300
+        format:
+          type: string
+          enum:
+            - markdown
+            - html
+            - text
+        content:
+          type: string
+          minLength: 1
+          maxLength: 200000
+      additionalProperties: false
+    Document:
+      type: object
+      required:
+        - id
+        - space_id
+        - title
+        - format
+        - version
+        - searchable_version
+        - status
+        - failure
+        - restricted
+        - source
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        space_id:
+          type: string
+        title:
+          type: string
+        format:
+          type: string
+          enum:
+            - markdown
+            - html
+            - text
+        version:
+          type: integer
+          minimum: 1
+        searchable_version:
+          type:
+            - integer
+            - "null"
+          description: The version that search finds now
+        status:
+          type: string
+          enum:
+            - processing
+            - searchable
+            - failed
+          description: "`searchable`: the newest version can be found"
+        failure:
+          oneOf:
+            - $ref: "#/components/schemas/Failure"
+            - type: "null"
+        restricted:
+          type: boolean
+        source:
+          oneOf:
+            - $ref: "#/components/schemas/Origin"
+            - type: "null"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    Failure:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+          enum:
+            - no_text
+            - processing_failed
+        message:
+          type: string
+    Origin:
+      type: object
+      required:
+        - source_id
+        - page_id
+        - url
+      properties:
+        source_id:
+          type: string
+        page_id:
+          type: string
+          description: The ID of the page in the wiki
+        url:
+          type: string
+    Content:
+      type: object
+      required:
+        - document_id
+        - version
+        - title
+        - format
+        - content
+      properties:
+        document_id:
+          type: string
+        version:
+          type: integer
+        title:
+          type: string
+        format:
+          type: string
+        content:
+          type: string
+    Source:
+      type: object
+      required:
+        - id
+        - space_id
+        - name
+        - url
+        - created_at
+      properties:
+        id:
+          type: string
+        space_id:
+          type: string
+        name:
+          type: string
+        url:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    Sync:
+      type: object
+      required:
+        - id
+        - source_id
+        - status
+        - failure
+        - created
+        - updated
+        - unchanged
+        - deleted
+        - failed
+        - started_at
+        - finished_at
+      properties:
+        id:
+          type: string
+        source_id:
+          type: string
+        status:
+          type: string
+          enum:
+            - running
+            - done
+            - done_with_errors
+            - failed
+          description: "`done_with_errors`: some pages are in the dead letters. `failed`: nothing was deleted"
+        failure:
+          oneOf:
+            - type: object
+              required:
+                - code
+                - message
+              properties:
+                code:
+                  type: string
+                  enum:
+                    - feed_unavailable
+                    - feed_invalid
+                    - too_many_deletions
+                message:
+                  type: string
+            - type: "null"
+        created:
+          type: integer
+          minimum: 0
+        updated:
+          type: integer
+          minimum: 0
+        unchanged:
+          type: integer
+          minimum: 0
+        deleted:
+          type: integer
+          minimum: 0
+        failed:
+          type: integer
+          minimum: 0
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    Passage:
+      type: object
+      required:
+        - heading
+        - text
+      properties:
+        heading:
+          type:
+            - string
+            - "null"
+          description: The nearest heading above
+        text:
+          type: string
+          description: Plain text. Never HTML
+    SearchHit:
+      type: object
+      required:
+        - document_id
+        - space_id
+        - title
+        - version
+        - passage
+        - score
+      properties:
+        document_id:
+          type: string
+        space_id:
+          type: string
+        title:
+          type: string
+        version:
+          type: integer
+        passage:
+          $ref: "#/components/schemas/Passage"
+        score:
+          type: number
+          description: Only for the order in this answer
+    SearchResult:
+      type: object
+      required:
+        - mode
+        - degraded
+        - results
+      properties:
+        mode:
+          type: string
+          enum:
+            - hybrid
+            - keyword
+            - semantic
+        degraded:
+          type: boolean
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/SearchHit"
+    DeadLetter:
+      type: object
+      required:
+        - id
+        - sync_id
+        - page_id
+        - url
+        - attempts
+        - error
+        - died_at
+        - replayed_at
+      properties:
+        id:
+          type: string
+        sync_id:
+          type: string
+        page_id:
+          type: string
+        url:
+          type: string
+        attempts:
+          type: integer
+        error:
+          type: string
+          description: For people. Without credentials
+        died_at:
+          type: string
+          format: date-time
+        replayed_at:
+          type:
+            - string
+            - "null"
+          format: date-time

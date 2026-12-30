@@ -1,0 +1,30 @@
+// The pricing service. It calculates, and saves nothing.
+syntax = "proto3";
+
+package ridenow.v1;
+
+import "ridenow/v1/locations.proto";
+
+option go_package = "ridenow/gen/ridenow/v1;ridenowv1";
+
+service PricingService {
+  // The formula is in openapi.yaml, at POST /quotes.
+  rpc CalculatePrice(CalculatePriceRequest) returns (CalculatePriceResponse);
+}
+
+message CalculatePriceRequest {
+  Position pickup = 1;
+  Position destination = 2;
+  VehicleClass vehicle_class = 3;
+}
+
+message CalculatePriceResponse {
+  // Cents. Never a floating point number for money.
+  int64 amount_minor = 1;
+  // ISO 4217.
+  string currency = 2;
+  uint32 distance_m = 3;
+  uint32 duration_seconds = 4;
+  // 10 means 1.0, and 30 means 3.0. So nobody has to compare 1.1 with 1.1000000000000001.
+  uint32 surge_tenths = 5;
+}

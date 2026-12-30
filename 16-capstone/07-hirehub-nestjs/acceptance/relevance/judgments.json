@@ -1,0 +1,20 @@
+[
+  {"query": "js developer", "why": "js means JavaScript", "grades": {"js-dev": 3, "js-senior": 3, "ts-front": 2, "fe-react": 2, "node-back": 2, "qa": 1, "dev-rel": 1}},
+  {"query": "java developer", "why": "Java is not JavaScript. A recruiter who names every job is not a developer", "grades": {"java-back": 3, "java-senior": 3}},
+  {"query": "frontend developer", "why": "frontend, front-end and front end are the same word", "grades": {"ts-front": 3, "fe-react": 3, "js-dev": 2, "js-senior": 2}},
+  {"query": "kubernetes", "why": "k8s is the usual short form", "grades": {"sre": 3, "devops": 3, "ml-eng": 2}},
+  {"query": "python developer", "why": "The title counts more than the text", "grades": {"py-back": 3, "py-data": 2, "ml-eng": 2, "data-sci": 1, "dev-rel": 1}},
+  {"query": "data engineer", "why": "Not the job with the word data in every sentence", "grades": {"py-data": 3, "ml-eng": 2, "data-sci": 1}},
+  {"query": "nurse", "why": "People who work next to nurses are not nurses", "grades": {"nurse-icu": 3, "nurse-night": 3, "nurse-kids": 3, "carer": 1}},
+  {"query": "nurses", "why": "The plural finds the same", "grades": {"nurse-icu": 3, "nurse-night": 3, "nurse-kids": 3, "carer": 1}},
+  {"query": "cafe", "why": "No accent on the keyboard", "grades": {"cafe-lead": 3, "barista": 3}},
+  {"query": "truck driver", "why": "A lorry is a truck", "grades": {"truck": 3, "lorry-int": 3, "bus": 1}},
+  {"query": "lorry driver", "why": "And the other way round", "grades": {"lorry-int": 3, "truck": 3, "bus": 1}},
+  {"query": "acountant", "why": "One letter is missing", "grades": {"accountant": 3, "acc-payroll": 3, "controller": 1}},
+  {"query": "electrican", "why": "And another one", "grades": {"electrician": 3, "elec-app": 3}},
+  {"query": "maths teacher", "why": "maths means mathematics", "grades": {"maths": 3, "english": 1, "kinder": 1, "dev-rel": 1}},
+  {"query": "ux designer", "why": "The words UX and user experience", "grades": {"ux": 3, "ui": 3, "graphic": 1}},
+  {"query": "sales manager", "why": "Both words together are worth more than one", "grades": {"sales-mgr": 3, "sales-rep": 2, "marketing": 1}},
+  {"query": "cook", "why": "The kitchen assistant only helps one", "grades": {"cook": 3, "chef": 3, "kitchen-help": 1}},
+  {"query": "senior engineer java", "why": "The order of the words does not matter", "grades": {"java-senior": 3, "java-back": 2}}
+]

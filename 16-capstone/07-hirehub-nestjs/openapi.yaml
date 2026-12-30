@@ -1,0 +1,1668 @@
+openapi: 3.1.0
+info:
+  title: HireHub API
+  version: 1.0.0
+  summary: Candidates search jobs and apply. Companies decide.
+  description: |
+    The contract for capstone project 07. Conventions shared by all projects (errors, pagination, idempotency, request IDs, security
+    headers) are described in `16-capstone/BASELINE.md`, section 2.
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below. JSON bodies may have up to
+    64 KB. Text that contains the character U+0000 gives `422`.
+
+    **Signing in.** HireHub has no passwords. Keycloak issues the tokens, and this API only checks them:
+
+    | Check | Value |
+    |---|---|
+    | Signature | RS256, with a key from the JWKS of the issuer |
+    | `iss` | `OIDC_ISSUER`, exactly |
+    | `aud` | contains `OIDC_AUDIENCE` |
+    | `exp`, `nbf` | with at most 5 seconds of tolerance |
+    | `typ` in the payload | `Bearer`. An ID token has `ID` there, and is refused |
+    | `scope` | `openid` for people, `companies:write` for the back office. Otherwise `403`, `insufficient_scope` |
+
+    **Who may do what in a company**
+
+    Rights come from the database, and never from the token. "Department" means that the department of the job is one of the departments
+    of the member.
+
+    | Action | `company_admin` | `recruiter`, department | `viewer`, department | Member, other department | Everybody else |
+    |---|---|---|---|---|---|
+    | See a draft | yes | yes | yes | 404 | 404 |
+    | Create a job | yes | yes | 403 | 403 | 403 |
+    | Change, publish, close a draft | yes | yes | 403 | 404 | 404 |
+    | Change or close a published job | yes | yes | 403 | 403 | 403 |
+    | List the applications for a published job | yes | yes | without `salary_expectation` | 403 | 403 |
+    | See one application | yes | yes | without `salary_expectation` | 404 | 404 |
+    | Decide about an application | yes | yes | 403 | 404 | 404 |
+    | Manage members | yes | 403 | 403 | 403 | 403 |
+
+    The rule behind it: who may not see something gets `404`. Who may see it, but not do this, gets `403` with the code `not_allowed`.
+
+    **Order of checks.** Body size (`413`), broken JSON (`400`), token (`401`), scope (`403`), existence (`404`), rights (`403`),
+    input (`422`), state (`409`). Only the right for a department that stands in the body is checked after the input.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: identity
+    description: Accounts, companies and members
+  - name: jobs
+    description: Jobs of companies
+  - name: applications
+    description: Applications and decisions
+  - name: notifications
+    description: What happened to my applications
+  - name: search
+    description: Finding jobs
+security:
+  - oidc:
+      - openid
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        '200':
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness. Checks PostgreSQL.
+      description: Search and mail may be down. Then the service still accepts applications, so it stays ready.
+      security: []
+      responses:
+        '200':
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+        '503':
+          description: '`not_ready`'
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        '200':
+          description: Build information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Version'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. May listen on a separate port.
+      security: []
+      responses:
+        '200':
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /me:
+    get:
+      tags:
+        - identity
+      operationId: getMe
+      summary: Who am I here?
+      description: |
+        The first request with a valid token creates the account. It belongs to the pair of `iss` and `sub`. The email address is only a
+        copy, and never decides who somebody is.
+      security:
+        - oidc:
+            - openid
+      responses:
+        '200':
+          description: The account and its memberships
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /companies:
+    post:
+      tags:
+        - identity
+      operationId: createCompany
+      summary: Add a company, with its first admin
+      description: For the back office of HireHub, a program that signs in with client credentials and the scope `companies:write`.
+      security:
+        - oidc:
+            - companies:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewCompany'
+      responses:
+        '201':
+          description: The company
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Company'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /companies/{company_id}:
+    get:
+      tags:
+        - identity
+      operationId: getCompany
+      summary: A company, for everybody
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/CompanyId'
+      responses:
+        '200':
+          description: The company
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Company'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /companies/{company_id}/members:
+    get:
+      tags:
+        - identity
+      operationId: listMembers
+      summary: Members of a company, newest first. For its admins.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/CompanyId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of members
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /companies/{company_id}/members/{user_id}:
+    put:
+      tags:
+        - identity
+      operationId: putMember
+      summary: Add a member, or change role and departments. For its admins.
+      description: Valid from the next request of this person.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/CompanyId'
+        - $ref: '#/components/parameters/UserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberInput'
+      responses:
+        '200':
+          description: The member
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Member'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`last_admin`: a company always keeps one admin'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    delete:
+      tags:
+        - identity
+      operationId: removeMember
+      summary: Remove a member. For its admins.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/CompanyId'
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '204':
+          description: Removed. Again gives `204`, too.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`last_admin`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /jobs:
+    get:
+      tags:
+        - jobs
+      operationId: listJobs
+      summary: Published jobs, newest first
+      description: Comes from PostgreSQL, and works without the search.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/CompanyFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of jobs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobPage'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /companies/{company_id}/jobs:
+    get:
+      tags:
+        - jobs
+      operationId: listCompanyJobs
+      summary: Jobs of a company in every status, newest first. For its members.
+      description: Admins see all departments, and everybody else only their own.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/CompanyId'
+        - $ref: '#/components/parameters/JobStatusFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of jobs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    post:
+      tags:
+        - jobs
+      operationId: createJob
+      summary: Write a job. It starts as a draft.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/CompanyId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobInput'
+      responses:
+        '201':
+          description: The job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /jobs/{job_id}:
+    get:
+      tags:
+        - jobs
+      operationId: getJob
+      summary: A job
+      description: Everybody can see a job that is `published` or `closed`. A `draft` exists only for members with this department.
+      security:
+        - {}
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    patch:
+      tags:
+        - jobs
+      operationId: updateJob
+      summary: Change a job
+      description: |
+        Only the fields that are sent. Who moves a job to another department needs rights in both. Each change increases `version` by one,
+        and so do publishing and closing.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JobPatch'
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`job_closed`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /jobs/{job_id}/publish:
+    post:
+      tags:
+        - jobs
+      operationId: publishJob
+      summary: Publish a draft
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The job. Again gives the same answer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`job_closed`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /jobs/{job_id}/close:
+    post:
+      tags:
+        - jobs
+      operationId: closeJob
+      summary: Stop taking applications
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: The job. Again gives the same answer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`job_not_published`: it is still a draft'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /jobs/{job_id}/applications:
+    post:
+      tags:
+        - applications
+      operationId: apply
+      summary: Apply for a job
+      description: One application for each person and job, also after a withdrawal.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewApplication'
+      responses:
+        '201':
+          description: The application
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`already_applied`, `job_closed`, or `idempotency_request_in_progress`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+    get:
+      tags:
+        - applications
+      operationId: listApplications
+      summary: Applications for a job, newest first. For members with this department.
+      description: Somebody who has applied for this job does not find their own application here.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+        - $ref: '#/components/parameters/ApplicationStatusFilter'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of applications
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplicationPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /me/applications:
+    get:
+      tags:
+        - applications
+      operationId: listMyApplications
+      summary: Own applications, newest first
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of applications
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApplicationPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /applications/{application_id}:
+    get:
+      tags:
+        - applications
+      operationId: getApplication
+      summary: An application, for the candidate and for members with this department
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/ApplicationId'
+      responses:
+        '200':
+          description: The application
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /applications/{application_id}/status:
+    put:
+      tags:
+        - applications
+      operationId: decide
+      summary: Move an application forward, or reject it
+      description: |
+        For admins and recruiters with this department.
+
+        | From | To |
+        |---|---|
+        | `submitted` | `in_review`, `rejected` |
+        | `in_review` | `interview`, `rejected` |
+        | `interview` | `offer`, `rejected` |
+        | `offer` | `hired`, `rejected` |
+
+        `hired`, `rejected` and `withdrawn` are final.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/ApplicationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Decision'
+      responses:
+        '200':
+          description: The application. The same status again changes nothing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          description: '`not_allowed`, `insufficient_scope`, or `own_application`: nobody decides about themselves'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`invalid_transition`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /applications/{application_id}/withdraw:
+    post:
+      tags:
+        - applications
+      operationId: withdraw
+      summary: Take back an own application
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/ApplicationId'
+      responses:
+        '200':
+          description: The application. Again gives the same answer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Application'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`invalid_transition`: it is already `hired` or `rejected`'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /me/notifications:
+    get:
+      tags:
+        - notifications
+      operationId: listNotifications
+      summary: Own notifications, newest first
+      description: |
+        One for each event, no matter how often the event was delivered. They arrive a few seconds after the event. An email follows if
+        the address is verified.
+      security:
+        - oidc:
+            - openid
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of notifications
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        4XX:
+          $ref: '#/components/responses/Problem'
+  /search/jobs:
+    get:
+      tags:
+        - search
+      operationId: searchJobs
+      summary: Search published jobs
+      description: |
+        Results may be up to 5 seconds behind.
+
+        - `remote`, `employment_type` and `skill` may appear several times. Within one of them, one match is enough. Between them, all must match.
+        - **Facets** count what is left after all *other* filters. So after a click on `remote=remote`, the numbers for `onsite` and `hybrid`
+          are still there.
+        - Upper and lower case, accents, plural forms, usual short forms (`js`, `k8s`) and one wrong letter in a long word make no difference.
+        - `sort=relevance` is the default with `q`, and `newest` without it.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - $ref: '#/components/parameters/CompanyFilter'
+        - $ref: '#/components/parameters/City'
+        - $ref: '#/components/parameters/Country'
+        - $ref: '#/components/parameters/Remote'
+        - $ref: '#/components/parameters/EmploymentTypeFilter'
+        - $ref: '#/components/parameters/Skill'
+        - $ref: '#/components/parameters/SalaryFrom'
+        - $ref: '#/components/parameters/Currency'
+        - $ref: '#/components/parameters/Sort'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: A page of results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchPage'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '503':
+          description: '`search_unavailable`. Everything else still works.'
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        4XX:
+          $ref: '#/components/responses/Problem'
+components:
+  securitySchemes:
+    oidc:
+      type: openIdConnect
+      description: Keycloak. Browsers use the authorization code flow with PKCE, programs use client credentials.
+      openIdConnectUrl: http://localhost:8180/realms/hirehub/.well-known/openid-configuration
+  headers:
+    RetryAfter:
+      description: Seconds
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: '`Bearer`, with `error` if a token was sent'
+      schema:
+        type: string
+  parameters:
+    CompanyId:
+      name: company_id
+      in: path
+      required: true
+      schema:
+        type: string
+    UserId:
+      name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+    JobId:
+      name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+    ApplicationId:
+      name: application_id
+      in: path
+      required: true
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+    CompanyFilter:
+      name: company_id
+      in: query
+      schema:
+        type: string
+    JobStatusFilter:
+      name: status
+      in: query
+      schema:
+        $ref: '#/components/schemas/JobStatus'
+    ApplicationStatusFilter:
+      name: status
+      in: query
+      schema:
+        $ref: '#/components/schemas/ApplicationStatus'
+    Q:
+      name: q
+      in: query
+      schema:
+        type: string
+        maxLength: 200
+    City:
+      name: city
+      in: query
+      description: Without regard to case and accents
+      schema:
+        type: string
+        maxLength: 80
+    Country:
+      name: country
+      in: query
+      schema:
+        type: string
+        pattern: ^[A-Z]{2}$
+    Remote:
+      name: remote
+      in: query
+      schema:
+        type: array
+        maxItems: 20
+        items:
+          $ref: '#/components/schemas/Remote'
+      style: form
+      explode: true
+    EmploymentTypeFilter:
+      name: employment_type
+      in: query
+      schema:
+        type: array
+        maxItems: 20
+        items:
+          $ref: '#/components/schemas/EmploymentType'
+      style: form
+      explode: true
+    Skill:
+      name: skill
+      in: query
+      schema:
+        type: array
+        maxItems: 20
+        items:
+          type: string
+          maxLength: 40
+      style: form
+      explode: true
+    SalaryFrom:
+      name: salary_from
+      in: query
+      description: Jobs whose upper end is at least this amount per year. Only together with `currency`. Jobs without a salary do not
+        match.
+      schema:
+        type: integer
+        minimum: 1
+    Currency:
+      name: currency
+      in: query
+      schema:
+        type: string
+        pattern: ^[A-Z]{3}$
+    Sort:
+      name: sort
+      in: query
+      schema:
+        enum:
+          - relevance
+          - newest
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+  responses:
+    Unauthenticated:
+      description: '`unauthenticated`. No token, or one that is wrong in any way. The answer does not say which check failed.'
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: '`not_allowed`, or `insufficient_scope`'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: '`not_found`. It does not exist, or the caller may not see it.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationFailed:
+      description: '`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large`
+        (413) or `unsupported_media_type` (415)
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Problem:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - code
+              - message
+            properties:
+              path:
+                type: string
+              code:
+                type: string
+              message:
+                type: string
+    Health:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          const: ok
+    Version:
+      type: object
+      additionalProperties: false
+      required:
+        - version
+        - revision
+      properties:
+        version:
+          type: string
+        revision:
+          type: string
+    Person:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - display_name
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+    CompanyRef:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+    JobRef:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+    Role:
+      enum:
+        - company_admin
+        - recruiter
+        - viewer
+    Department:
+      type: string
+      pattern: ^[a-z][a-z0-9-]{0,39}$
+      examples:
+        - engineering
+    Membership:
+      type: object
+      additionalProperties: false
+      required:
+        - company
+        - role
+        - departments
+      properties:
+        company:
+          $ref: '#/components/schemas/CompanyRef'
+        role:
+          $ref: '#/components/schemas/Role'
+        departments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Department'
+    Me:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - display_name
+        - email
+        - email_verified
+        - memberships
+        - created_at
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        email:
+          type:
+            - string
+            - 'null'
+        email_verified:
+          type: boolean
+        memberships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Membership'
+        created_at:
+          type: string
+          format: date-time
+    NewCompany:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - admin_user_id
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+        admin_user_id:
+          type: string
+          description: Somebody who has signed in at least once. Otherwise `422`.
+    Company:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - created_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    MemberInput:
+      type: object
+      additionalProperties: false
+      required:
+        - role
+        - departments
+      properties:
+        role:
+          $ref: '#/components/schemas/Role'
+        departments:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Department'
+          description: Empty for `company_admin`, who has all of them. At least one for the other roles.
+    Member:
+      type: object
+      additionalProperties: false
+      required:
+        - user
+        - role
+        - departments
+        - created_at
+      properties:
+        user:
+          $ref: '#/components/schemas/Person'
+        role:
+          $ref: '#/components/schemas/Role'
+        departments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Department'
+        created_at:
+          type: string
+          format: date-time
+    MemberPage:
+      type: object
+      additionalProperties: false
+      required:
+        - data
+        - next_cursor
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Member'
+        next_cursor:
+          type:
+            - string
+            - 'null'
+    Remote:
+      enum:
+        - onsite
+        - hybrid
+        - remote
+    EmploymentType:
+      enum:
+        - full_time
+        - part_time
+        - contract
+        - internship
+    JobStatus:
+      enum:
+        - draft
+        - published
+        - closed
+    ApplicationStatus:
+      enum:
+        - submitted
+        - in_review
+        - interview
+        - offer
+        - hired
+        - rejected
+        - withdrawn
+    Location:
+      type: object
+      additionalProperties: false
+      required:
+        - city
+        - country
+      properties:
+        city:
+          type: string
+          minLength: 1
+          maxLength: 80
+        country:
+          type: string
+          pattern: ^[A-Z]{2}$
+    Money:
+      type: object
+      additionalProperties: false
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 1
+          maximum: 100000000000
+        currency:
+          type: string
+          pattern: ^[A-Z]{3}$
+    SalaryRange:
+      type: object
+      additionalProperties: false
+      required:
+        - min_minor
+        - max_minor
+        - currency
+      properties:
+        min_minor:
+          type: integer
+          minimum: 1
+          maximum: 100000000000
+        max_minor:
+          type: integer
+          minimum: 1
+          maximum: 100000000000
+        currency:
+          type: string
+          pattern: ^[A-Z]{3}$
+      description: Per year. `max_minor` is not smaller than `min_minor`.
+    JobInput:
+      type: object
+      additionalProperties: false
+      required:
+        - title
+        - description
+        - department
+        - skills
+        - location
+        - remote
+        - employment_type
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        department:
+          $ref: '#/components/schemas/Department'
+        skills:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 40
+        location:
+          oneOf:
+            - $ref: '#/components/schemas/Location'
+            - type: 'null'
+          description: May be `null` only with `remote`
+        remote:
+          $ref: '#/components/schemas/Remote'
+        employment_type:
+          $ref: '#/components/schemas/EmploymentType'
+        salary:
+          oneOf:
+            - $ref: '#/components/schemas/Money'
+            - type: 'null'
+          description: One amount per year. It means the same lower and upper end. Not together with `salary_range`.
+          deprecated: true
+        salary_range:
+          oneOf:
+            - $ref: '#/components/schemas/SalaryRange'
+            - type: 'null'
+          description: From milestone M7 on
+    JobPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        department:
+          $ref: '#/components/schemas/Department'
+        skills:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 40
+        location:
+          oneOf:
+            - $ref: '#/components/schemas/Location'
+            - type: 'null'
+          description: May be `null` only with `remote`
+        remote:
+          $ref: '#/components/schemas/Remote'
+        employment_type:
+          $ref: '#/components/schemas/EmploymentType'
+        salary:
+          oneOf:
+            - $ref: '#/components/schemas/Money'
+            - type: 'null'
+          description: One amount per year. It means the same lower and upper end. Not together with `salary_range`.
+          deprecated: true
+        salary_range:
+          oneOf:
+            - $ref: '#/components/schemas/SalaryRange'
+            - type: 'null'
+          description: From milestone M7 on
+      minProperties: 1
+    Job:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - company
+        - title
+        - description
+        - department
+        - skills
+        - location
+        - remote
+        - employment_type
+        - salary
+        - status
+        - version
+        - created_at
+        - published_at
+        - closed_at
+      properties:
+        id:
+          type: string
+        company:
+          $ref: '#/components/schemas/CompanyRef'
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        department:
+          $ref: '#/components/schemas/Department'
+        skills:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 40
+        location:
+          oneOf:
+            - $ref: '#/components/schemas/Location'
+            - type: 'null'
+          description: May be `null` only with `remote`
+        remote:
+          $ref: '#/components/schemas/Remote'
+        employment_type:
+          $ref: '#/components/schemas/EmploymentType'
+        salary:
+          oneOf:
+            - $ref: '#/components/schemas/Money'
+            - type: 'null'
+          description: The lower end of `salary_range`
+          deprecated: true
+        salary_range:
+          oneOf:
+            - $ref: '#/components/schemas/SalaryRange'
+            - type: 'null'
+          description: From milestone M7 on
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+        published_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+        closed_at:
+          type:
+            - string
+            - 'null'
+          format: date-time
+    JobPage:
+      type: object
+      additionalProperties: false
+      required:
+        - data
+        - next_cursor
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Job'
+        next_cursor:
+          type:
+            - string
+            - 'null'
+    NewApplication:
+      type: object
+      additionalProperties: false
+      required:
+        - cover_letter
+        - salary_expectation
+      properties:
+        cover_letter:
+          type: string
+          minLength: 1
+          maxLength: 5000
+        salary_expectation:
+          oneOf:
+            - $ref: '#/components/schemas/Money'
+            - type: 'null'
+    Application:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - job
+        - candidate
+        - status
+        - cover_letter
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        job:
+          $ref: '#/components/schemas/JobRef'
+        candidate:
+          $ref: '#/components/schemas/Person'
+        status:
+          $ref: '#/components/schemas/ApplicationStatus'
+        cover_letter:
+          type: string
+        salary_expectation:
+          oneOf:
+            - $ref: '#/components/schemas/Money'
+            - type: 'null'
+          description: Missing in the answer for a `viewer`
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    ApplicationPage:
+      type: object
+      additionalProperties: false
+      required:
+        - data
+        - next_cursor
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Application'
+        next_cursor:
+          type:
+            - string
+            - 'null'
+    Decision:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          enum:
+            - in_review
+            - interview
+            - offer
+            - hired
+            - rejected
+    Notification:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - type
+        - application_id
+        - job
+        - status
+        - created_at
+      properties:
+        id:
+          type: string
+        type:
+          enum:
+            - application_received
+            - application_status_changed
+        application_id:
+          type: string
+        job:
+          $ref: '#/components/schemas/JobRef'
+        status:
+          $ref: '#/components/schemas/ApplicationStatus'
+        created_at:
+          type: string
+          format: date-time
+          description: Time of the event
+    NotificationPage:
+      type: object
+      additionalProperties: false
+      required:
+        - data
+        - next_cursor
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notification'
+        next_cursor:
+          type:
+            - string
+            - 'null'
+    FacetValue:
+      type: object
+      additionalProperties: false
+      required:
+        - value
+        - count
+      properties:
+        value:
+          type: string
+        count:
+          type: integer
+    Facets:
+      type: object
+      additionalProperties: false
+      required:
+        - remote
+        - employment_type
+        - skills
+      properties:
+        remote:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetValue'
+        employment_type:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetValue'
+        skills:
+          type: array
+          items:
+            $ref: '#/components/schemas/FacetValue'
+          maxItems: 20
+          description: The most frequent ones
+    SearchPage:
+      type: object
+      additionalProperties: false
+      required:
+        - data
+        - facets
+        - total
+        - total_is_exact
+        - next_cursor
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Job'
+        facets:
+          $ref: '#/components/schemas/Facets'
+        total:
+          type: integer
+        total_is_exact:
+          type: boolean
+          description: '`false` if there are at least `total` results'
+        next_cursor:
+          type:
+            - string
+            - 'null'

@@ -1,0 +1,1984 @@
+openapi: 3.1.0
+info:
+  title: GymFlow API
+  version: 1.0.0
+  summary: Members pay monthly, book classes and open the door with a code.
+  description: |
+    The contract for capstone project 06. Conventions shared by all projects (errors, pagination, idempotency,
+    request IDs, security headers) are described in `16-capstone/BASELINE.md`, section 2.
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below.
+    JSON bodies may have up to 64 KB. Text that contains the character U+0000 gives `422`.
+
+    **Four kinds of callers**
+
+    | Caller | Proves itself with | Needs a CSRF token |
+    |---|---|---|
+    | Member or staff in a browser | Session cookie | yes |
+    | Door device | `X-Api-Key`, a key that belongs to one gym | no |
+    | Operator of GymFlow | `X-Api-Key`, the operator key | no |
+    | Payment provider | A signature | no |
+
+    **Sessions.** The cookie is `__Host-session=...; Secure; HttpOnly; SameSite=Lax; Path=/`, always with `Secure`, also on
+    `localhost`. It is a random ID, and everything else is on the server. A session ends `SESSION_IDLE_SECONDS` after the last
+    request, and at the latest `SESSION_ABSOLUTE_SECONDS` after login.
+
+    **CSRF.** Every `POST`, `PUT`, `PATCH` and `DELETE` with a session cookie needs the token of this session in
+    `X-CSRF-Token`. If the request has an `Origin`, it must be `PUBLIC_BASE_URL` or one of `CORS_ORIGINS`. Otherwise the
+    answer is `403` with the code `csrf_failed`.
+
+    **MFA.** Staff need a second factor. Until then, a staff session may only use paths below `/auth`. Everything else gives
+    `403` with the code `mfa_required`.
+
+    **Gyms are separated.** Everything belongs to one gym. Things of another gym do not exist for the caller (`404`).
+
+    **Order of checks.** Body size (`413`), caller (`401`), CSRF, MFA and role (`403`), input (`422`), existence (`404`), state.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: auth
+    description: Sessions and the second factor
+  - name: gyms
+    description: Gyms, members and passes
+  - name: billing
+    description: Plans, subscriptions and invoices
+  - name: classes
+    description: Classes, bookings and the waitlist
+  - name: door
+    description: Devices and check-in
+  - name: flags
+    description: Feature flags
+security:
+  - session: []
+
+paths:
+  /healthz:
+    get:
+      tags: [operations]
+      operationId: getHealth
+      summary: "Liveness. No dependency checks."
+      security: []
+      responses:
+        "200":
+          description: "The process can serve requests"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /readyz:
+    get:
+      tags: [operations]
+      operationId: getReadiness
+      summary: "Readiness. Checks PostgreSQL and Redis."
+      description: |
+        Without Redis there are no sessions, so nobody could sign in.
+      security: []
+      responses:
+        "200":
+          description: "Ready for traffic"
+          content:
+            application/json:
+              schema: { type: object }
+        "503":
+          description: "`not_ready`"
+          headers:
+            Retry-After: { $ref: "#/components/headers/RetryAfter" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /version:
+    get:
+      tags: [operations]
+      operationId: getVersion
+      summary: "Version and Git commit of the running build"
+      security: []
+      responses:
+        "200":
+          description: "Build information"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Version" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /metrics:
+    get:
+      tags: [operations]
+      operationId: getMetrics
+      summary: "Prometheus metrics. May listen on a separate port."
+      security: []
+      responses:
+        "200":
+          description: "Prometheus text format"
+          content:
+            text/plain:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /login:
+    get:
+      tags: [auth]
+      operationId: getLoginPage
+      summary: "The login page"
+      description: |
+        The only HTML page of the service. It signs in with a small inline script. `Content-Security-Policy` allows this script by a
+        nonce that is new for each answer, with `script-src 'nonce-...'` and without `unsafe-inline`. `Cache-Control: no-store`.
+      security: []
+      responses:
+        "200":
+          description: "The page"
+          content:
+            text/html:
+              schema: { type: string }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/session:
+    get:
+      tags: [auth]
+      operationId: getSession
+      summary: "Who am I? Also gives the CSRF token."
+      description: |
+        Without a valid session cookie, it starts an anonymous session, because the login needs a CSRF token as well.
+        Sent with `Cache-Control: no-store`.
+      security: []
+      responses:
+        "200":
+          description: "The session. `Set-Cookie` only if a new one was started."
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/SessionCookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: "Sign in"
+      description: |
+        Needs the cookie and the CSRF token of an anonymous session. The answer has a **new** session ID and a new CSRF token, and
+        the old ones are worthless.
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: "The new session"
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/SessionCookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "401":
+          description: "`invalid_credentials`. The same answer, equally fast, for an unknown email and for a wrong password."
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "403":
+          description: "`csrf_failed`, also without a session cookie"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: "End this session on every instance"
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "204":
+          description: "Ended. `Set-Cookie` removes the cookie."
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/logout-all:
+    post:
+      tags: [auth]
+      operationId: logoutAll
+      summary: "End all sessions of this user, on all devices"
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "204":
+          description: "Ended"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/password:
+    put:
+      tags: [auth]
+      operationId: changePassword
+      summary: "Change the password"
+      description: |
+        All other sessions of this user end. This one gets a new ID.
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangePassword" }
+      responses:
+        "200":
+          description: "The session with its new ID"
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/SessionCookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "401":
+          description: "`invalid_credentials` (the current password is wrong), or `unauthenticated`"
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/mfa/totp:
+    post:
+      tags: [auth]
+      operationId: startTotp
+      summary: "Get a secret for the authenticator app"
+      description: |
+        For staff without a second factor. Again before the confirmation, it replaces the secret. SHA-1, 6 digits, 30 seconds.
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "200":
+          description: "The secret, shown only here. `Cache-Control: no-store`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TotpSecret" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`mfa_already_enrolled`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/mfa/totp/confirm:
+    post:
+      tags: [auth]
+      operationId: confirmTotp
+      summary: "Prove that the app works, and get recovery codes"
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TotpCode" }
+      responses:
+        "200":
+          description: "Enrolled. The session has a new ID, and `mfa` is `done`."
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/SessionCookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MfaEnrolled" }
+        "401":
+          description: "`invalid_code`"
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`mfa_already_enrolled`, or `mfa_not_started`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/MfaLocked" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /auth/mfa/verify:
+    post:
+      tags: [auth]
+      operationId: verifyMfa
+      summary: "Enter the second factor after the login"
+      description: |
+        Send exactly one of the two fields. A code of the app is accepted one step early or late, and works once. A recovery code works once.
+        Five wrong answers in a row lock the second factor of this account for `MFA_LOCK_SECONDS`, in every session. A right code does not help then.
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MfaVerify" }
+      responses:
+        "200":
+          description: "The session has a new ID, and `mfa` is `done`"
+          headers:
+            Set-Cookie: { $ref: "#/components/headers/SessionCookie" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "401":
+          description: "`invalid_code`, also for a code that was used before"
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`mfa_not_needed`, `mfa_already_done`, or `mfa_not_started`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/MfaLocked" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /gyms:
+    post:
+      tags: [gyms]
+      operationId: createGym
+      summary: "Open a gym, with a first staff account"
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewGym" }
+      responses:
+        "201":
+          description: "The gym and its staff account"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GymCreated" }
+        "409":
+          description: "`email_taken`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /gyms/{gym_id}:
+    get:
+      tags: [gyms]
+      operationId: getGym
+      summary: "A gym, for everybody"
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/GymId" }
+      responses:
+        "200":
+          description: "The gym"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Gym" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /gyms/{gym_id}/members:
+    post:
+      tags: [gyms]
+      operationId: createMember
+      summary: "Create a member account"
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/GymId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewAccount" }
+      responses:
+        "201":
+          description: "The account"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`email_taken`. Addresses are unique in the whole service, without regard to case."
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /gyms/{gym_id}/plans:
+    get:
+      tags: [billing]
+      operationId: listPlans
+      summary: "Plans that can be bought, newest first"
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/GymId" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of plans"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PlanPage" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /members:
+    get:
+      tags: [gyms]
+      operationId: listMembers
+      summary: "Members of the own gym, newest first. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/EmailFilter" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of members"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /passes:
+    post:
+      tags: [gyms]
+      operationId: createPass
+      summary: "Let a member in without a subscription. For staff."
+      description: |
+        For guests, and for people who pay in cash at the desk. If a member has several passes, the latest end counts.
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewPass" }
+      responses:
+        "201":
+          description: "The pass"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Pass" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /me/membership:
+    get:
+      tags: [gyms]
+      operationId: getMembership
+      summary: "What the signed-in member may do now"
+      description: |
+        | Situation | `can_enter` | `can_book` |
+        |---|---|---|
+        | A valid pass, or a subscription that is `active` | yes | yes |
+        | A subscription that is `past_due` | yes | no |
+        | Anything else | no | no |
+      responses:
+        "200":
+          description: "The membership"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Membership" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /plans:
+    post:
+      tags: [billing]
+      operationId: createPlan
+      summary: "Create a plan. For staff."
+      description: |
+        A price never changes. For a new price, create a new plan and archive the old one.
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewPlan" }
+      responses:
+        "201":
+          description: "The plan"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Plan" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /plans/{plan_id}:
+    delete:
+      tags: [billing]
+      operationId: archivePlan
+      summary: "Stop selling a plan. For staff."
+      description: |
+        Subscriptions that exist go on at the old price.
+      parameters:
+        - { $ref: "#/components/parameters/PlanId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "204":
+          description: "Archived"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /plans/{plan_id}/billing-dates:
+    get:
+      tags: [billing]
+      operationId: getBillingDates
+      summary: "When would I be charged?"
+      description: |
+        The renewals of a subscription that starts on `start_on`. The first payment is due at once and is not in the list.
+
+        - The day of the month is that of `start_on`. If a month has no such day, its last day counts. The month after that goes back
+          to the original day: 31 January, 29 February, 31 March.
+        - Renewals are due at 06:00 local time in the time zone of the gym.
+        - Only for plans with the interval `month` (`409`, `wrong_interval`).
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/PlanId" }
+        - { $ref: "#/components/parameters/StartOn" }
+        - { $ref: "#/components/parameters/Count" }
+      responses:
+        "200":
+          description: "The next dates"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BillingDates" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`wrong_interval`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /subscriptions:
+    get:
+      tags: [billing]
+      operationId: listSubscriptions
+      summary: "Subscriptions of the own gym, newest first. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/StatusFilter" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of subscriptions"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [billing]
+      operationId: createSubscription
+      summary: "Buy a membership. For members."
+      description: |
+        Charges the first period at once. The answer usually comes before the payment is decided, so the status is `pending`. If the first
+        payment fails, the subscription is `cancelled`. A member can have one subscription that is not `cancelled`.
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKeyRequired" }
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewSubscription" }
+      responses:
+        "201":
+          description: "The subscription"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+        "400": { $ref: "#/components/responses/IdempotencyKeyMissing" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`already_subscribed`, `plan_archived`, or `idempotency_request_in_progress`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /subscriptions/{subscription_id}:
+    get:
+      tags: [billing]
+      operationId: getSubscription
+      summary: "A subscription, for its member and for staff"
+      parameters:
+        - { $ref: "#/components/parameters/SubscriptionId" }
+      responses:
+        "200":
+          description: "The subscription"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /subscriptions/{subscription_id}/cancel:
+    post:
+      tags: [billing]
+      operationId: cancelSubscription
+      summary: "Cancel at the end of the paid period"
+      description: |
+        For its member and for staff. An `active` subscription goes on until `current_period_end`. One that is `past_due` ends at once,
+        and nothing more is charged. Again gives the same answer.
+      parameters:
+        - { $ref: "#/components/parameters/SubscriptionId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "200":
+          description: "The subscription"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`payment_pending`: the first payment is not decided yet"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /subscriptions/{subscription_id}/resume:
+    post:
+      tags: [billing]
+      operationId: resumeSubscription
+      summary: "Take back a cancellation before it is valid"
+      parameters:
+        - { $ref: "#/components/parameters/SubscriptionId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "200":
+          description: "The subscription"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`subscription_cancelled`: it has ended"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /subscriptions/{subscription_id}/payment-method:
+    put:
+      tags: [billing]
+      operationId: changePaymentMethod
+      summary: "Use another card. For its member."
+      description: |
+        If the subscription is `past_due`, the open invoice is charged at once.
+      parameters:
+        - { $ref: "#/components/parameters/SubscriptionId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PaymentMethod" }
+      responses:
+        "200":
+          description: "The subscription"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`subscription_cancelled`, or `payment_pending`: a payment with the old card is not decided yet"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /subscriptions/{subscription_id}/invoices:
+    get:
+      tags: [billing]
+      operationId: listInvoices
+      summary: "Invoices, newest first. For its member and for staff."
+      description: |
+        One invoice for each period, without gaps and without overlaps. If the scheduler was off, the missing periods are charged one after the
+        other. While an invoice is `open`, no new one is created.
+      parameters:
+        - { $ref: "#/components/parameters/SubscriptionId" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of invoices"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InvoicePage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /webhooks/payments:
+    post:
+      tags: [billing]
+      operationId: receivePaymentEvent
+      summary: "An event from the payment provider"
+      description: |
+        Standard Webhooks v1. The signature covers the raw bytes of the body. Every secret in `PAYMENT_WEBHOOK_SECRETS` is accepted.
+
+        | Event | Effect |
+        |---|---|
+        | `payment.succeeded` | The invoice is `paid`. A subscription that is `pending` or `past_due` becomes `active` |
+        | `payment.failed`, first payment | The invoice is `uncollectible`, and the subscription is `cancelled` (`payment_failed`) |
+        | `payment.failed`, renewal | The subscription is `past_due`. The next attempt follows after the next pause in `DUNNING_DELAYS_SECONDS`. After the last one, the invoice is `uncollectible` and the subscription is `cancelled` (`payment_failed`) |
+        | `payment.refunded` | The invoice is `refunded`, and the subscription is `cancelled` (`refunded`) |
+
+        A payment is decided once. After `payment.refunded` nothing changes any more, and after `payment.succeeded` only a refund counts.
+        Events that are repeated, unknown, or name another amount or currency are answered with `200` and change nothing.
+      security:
+        - webhookSignature: []
+      parameters:
+        - { $ref: "#/components/parameters/WebhookId" }
+        - { $ref: "#/components/parameters/WebhookTimestamp" }
+        - { $ref: "#/components/parameters/WebhookSignature" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PaymentEvent" }
+      responses:
+        "200":
+          description: "Stored. The effect may follow a moment later."
+        "400":
+          description: "`malformed_json`, although the signature is right"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "401":
+          description: "`invalid_signature`"
+          headers:
+            WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /classes:
+    get:
+      tags: [classes]
+      operationId: listClasses
+      summary: "Classes of the own gym, next one first"
+      parameters:
+        - { $ref: "#/components/parameters/From" }
+        - { $ref: "#/components/parameters/To" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of classes"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClassPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [classes]
+      operationId: createClass
+      summary: "Plan a class. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewClass" }
+      responses:
+        "201":
+          description: "The class"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Class" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /classes/{class_id}:
+    get:
+      tags: [classes]
+      operationId: getClass
+      summary: "A class"
+      parameters:
+        - { $ref: "#/components/parameters/ClassId" }
+      responses:
+        "200":
+          description: "The class"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Class" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [classes]
+      operationId: updateClass
+      summary: "Change the number of places. For staff."
+      description: |
+        New places go to the waitlist first, in its order.
+      parameters:
+        - { $ref: "#/components/parameters/ClassId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateClass" }
+      responses:
+        "200":
+          description: "The class"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Class" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`capacity_too_small` (more people are booked or have an offer), `class_cancelled`, or `class_started`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /classes/{class_id}/cancel:
+    post:
+      tags: [classes]
+      operationId: cancelClass
+      summary: "Cancel a class and all its bookings. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/ClassId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "200":
+          description: "The class"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Class" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`class_started`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /classes/{class_id}/bookings:
+    get:
+      tags: [classes]
+      operationId: listBookings
+      summary: "Who is coming, and who waits. In the order in which they came. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/ClassId" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of bookings that are `booked`, `offered` or `waitlisted`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BookingPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [classes]
+      operationId: createBooking
+      summary: "Book a place, or join the waitlist. For members."
+      description: |
+        If the class is full, or if somebody is already waiting, the status is `waitlisted`. A free place always goes to the person who has waited
+        longest, and never to a new request.
+      parameters:
+        - { $ref: "#/components/parameters/ClassId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "201":
+          description: "The booking"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Booking" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: "`membership_required` (none that is valid until the class starts), `membership_past_due`, or as in `Forbidden`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`already_booked` (also if waitlisted), `class_cancelled`, or `class_started`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /me/bookings:
+    get:
+      tags: [classes]
+      operationId: listMyBookings
+      summary: "Own bookings, newest first"
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of bookings in every status"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BookingPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /bookings/{booking_id}:
+    get:
+      tags: [classes]
+      operationId: getBooking
+      summary: "A booking, for its member and for staff"
+      parameters:
+        - { $ref: "#/components/parameters/BookingId" }
+      responses:
+        "200":
+          description: "The booking"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Booking" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [classes]
+      operationId: cancelBooking
+      summary: "Give up a place, an offer, or a position on the waitlist"
+      description: |
+        For its member and for staff. A place that becomes free goes to the waitlist in the same transaction. Again gives `204`, too.
+      parameters:
+        - { $ref: "#/components/parameters/BookingId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "204":
+          description: "Cancelled"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`class_started`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /bookings/{booking_id}/accept:
+    post:
+      tags: [classes]
+      operationId: acceptOffer
+      summary: "Accept an offered place"
+      description: |
+        Again on an accepted offer gives the same answer.
+      parameters:
+        - { $ref: "#/components/parameters/BookingId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "200":
+          description: "The booking. It is `booked`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Booking" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`no_offer`, `class_cancelled`, or `class_started`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`offer_expired`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /devices:
+    get:
+      tags: [door]
+      operationId: listDevices
+      summary: "Door devices of the own gym, newest first. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of devices"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DevicePage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [door]
+      operationId: createDevice
+      summary: "Add a door device. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewDevice" }
+      responses:
+        "201":
+          description: "The device with its key. The key is shown only here."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeviceCreated" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /devices/{device_id}:
+    delete:
+      tags: [door]
+      operationId: revokeDevice
+      summary: "Revoke a key. For staff."
+      description: |
+        Valid from the next request. Again gives `204`, too.
+      parameters:
+        - { $ref: "#/components/parameters/DeviceId" }
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "204":
+          description: "Revoked"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /me/check-in-code:
+    post:
+      tags: [door]
+      operationId: createCheckInCode
+      summary: "A code for the door, shown as a QR code. For members."
+      description: |
+        Signed, valid for `CHECK_IN_CODE_TTL_SECONDS`, and usable once. At most 200 characters, so that the QR code is easy to scan.
+        Everybody with an account gets one. The door decides.
+      parameters:
+        - { $ref: "#/components/parameters/Csrf" }
+      responses:
+        "200":
+          description: "The code, sent with `Cache-Control: no-store`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CheckInCode" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /check-ins:
+    get:
+      tags: [door]
+      operationId: listCheckIns
+      summary: "Who came, newest first. For staff."
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of check-ins"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CheckInPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    post:
+      tags: [door]
+      operationId: checkIn
+      summary: "Somebody shows a code at a door"
+      description: |
+        The device repeats the request with the same `Idempotency-Key` if it gets no answer. Then it gets the first answer again, and the door opens.
+        The same code with another key is a second person with the same code.
+      security:
+        - device: []
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKeyRequired" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewCheckIn" }
+      responses:
+        "201":
+          description: "Open the door"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CheckIn" }
+        "400": { $ref: "#/components/responses/IdempotencyKeyMissing" }
+        "401": { $ref: "#/components/responses/UnknownKey" }
+        "403":
+          description: "`wrong_gym`, or `membership_required`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: "`code_used`, or `already_checked_in` (less than `CHECK_IN_COOLDOWN_SECONDS` ago)"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "410":
+          description: "`code_expired`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "422":
+          description: "`invalid_code` (changed or unknown), `validation_failed`, or `idempotency_key_reused`"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /me/flags:
+    get:
+      tags: [flags]
+      operationId: getMyFlags
+      summary: "Flags for the web app of the signed-in user"
+      description: |
+        Only flags with `client_visible`. The rules are not shown.
+      responses:
+        "200":
+          description: "Name and value"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MyFlags" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /flags:
+    get:
+      tags: [flags]
+      operationId: listFlags
+      summary: "All flags, newest first"
+      security:
+        - operator: []
+      parameters:
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of flags"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FlagPage" }
+        "401": { $ref: "#/components/responses/UnknownKey" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /flags/{flag_key}:
+    put:
+      tags: [flags]
+      operationId: putFlag
+      summary: "Create or replace a flag"
+      description: |
+        Valid on every instance within 10 seconds. A flag is on for a user if `enabled` is `true`, and
+
+        - the gym of the user is in `gym_ids`, **or**
+        - the bucket of the user is below `percentage` × 100. The bucket is the first 4 bytes of `SHA-256("{flag_key}:{user_id}")`, read as a
+          big-endian number, modulo 10,000.
+
+        `enabled: false` turns it off for everybody. A flag that the service does not know, or cannot load, is off.
+
+        The service itself uses the flag `waitlist-offers`. It is evaluated for a member **when they join a waitlist**, and the result is stored in
+        `promotion` of the booking. Later changes of the flag do not change this booking.
+      security:
+        - operator: []
+      parameters:
+        - { $ref: "#/components/parameters/FlagKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PutFlag" }
+      responses:
+        "200":
+          description: "The flag"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Flag" }
+        "401": { $ref: "#/components/responses/UnknownKey" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+    delete:
+      tags: [flags]
+      operationId: deleteFlag
+      summary: "Delete a flag. Its changes stay visible."
+      security:
+        - operator: []
+      parameters:
+        - { $ref: "#/components/parameters/FlagKey" }
+      responses:
+        "204":
+          description: "Deleted"
+        "401": { $ref: "#/components/responses/UnknownKey" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+  /flags/{flag_key}/changes:
+    get:
+      tags: [flags]
+      operationId: listFlagChanges
+      summary: "Who changed what, newest first"
+      security:
+        - operator: []
+      parameters:
+        - { $ref: "#/components/parameters/FlagKey" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: "A page of changes"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FlagChangePage" }
+        "401": { $ref: "#/components/responses/UnknownKey" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "4XX": { $ref: "#/components/responses/Problem" }
+
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: __Host-session
+      description: Set by `GET /auth/session` and replaced by the login
+    device:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key of a door device
+    operator:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The operator key, created with a command
+    webhookSignature:
+      type: apiKey
+      in: header
+      name: webhook-signature
+      description: Standard Webhooks v1
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      description: "`next_cursor` of the page before. Anything else gives `422` with the code `invalid_cursor`."
+      schema: { type: string }
+    GymId:
+      name: gym_id
+      in: path
+      required: true
+      schema: { type: string }
+    PlanId:
+      name: plan_id
+      in: path
+      required: true
+      schema: { type: string }
+    SubscriptionId:
+      name: subscription_id
+      in: path
+      required: true
+      schema: { type: string }
+    ClassId:
+      name: class_id
+      in: path
+      required: true
+      schema: { type: string }
+    BookingId:
+      name: booking_id
+      in: path
+      required: true
+      schema: { type: string }
+    DeviceId:
+      name: device_id
+      in: path
+      required: true
+      schema: { type: string }
+    FlagKey:
+      name: flag_key
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[a-z0-9-]{1,64}$" }
+    EmailFilter:
+      name: email
+      in: query
+      description: "The whole address, without regard to case"
+      schema: { type: string }
+    StatusFilter:
+      name: status
+      in: query
+      schema: { $ref: "#/components/schemas/SubscriptionStatus" }
+    From:
+      name: from
+      in: query
+      description: "Start of the class at or after this time. The default is now."
+      schema: { type: string, format: date-time }
+    To:
+      name: to
+      in: query
+      description: "Start of the class before this time"
+      schema: { type: string, format: date-time }
+    StartOn:
+      name: start_on
+      in: query
+      required: true
+      schema: { type: string, format: date }
+    Count:
+      name: count
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 36, default: 12 }
+    Csrf:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      description: "`csrf_token` of this session"
+      schema: { type: string }
+    IdempotencyKeyRequired:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    WebhookId:
+      name: webhook-id
+      in: header
+      required: true
+      schema: { type: string }
+    WebhookTimestamp:
+      name: webhook-timestamp
+      in: header
+      required: true
+      description: "Unix seconds, at most 5 min away from now"
+      schema: { type: string }
+    WebhookSignature:
+      name: webhook-signature
+      in: header
+      required: true
+      description: "One or more `v1,<base64>` separated by spaces"
+      schema: { type: string }
+
+  headers:
+    SessionCookie:
+      description: "`__Host-session=...; Secure; HttpOnly; SameSite=Lax; Path=/`"
+      schema: { type: string }
+    WWWAuthenticate:
+      description: "`Session`, `ApiKey` or `Signature`"
+      schema: { type: string }
+    RetryAfter:
+      description: Seconds
+      schema: { type: integer, minimum: 0 }
+
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. No session, an ended one, or an anonymous one."
+      headers:
+        WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    UnknownKey:
+      description: "`unauthenticated`. The key is missing, unknown, revoked, or of the wrong kind."
+      headers:
+        WWW-Authenticate: { $ref: "#/components/headers/WWWAuthenticate" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Forbidden:
+      description: "`csrf_failed`, `mfa_required`, or `insufficient_role`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    NotFound:
+      description: "`not_found`. It does not exist, or it belongs to somebody else."
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    IdempotencyKeyMissing:
+      description: "`idempotency_key_required`, or `malformed_json`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    MfaLocked:
+      description: "`mfa_locked`"
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+    Problem:
+      description: "Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`), `payload_too_large` (413) or `unsupported_media_type` (415)"
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code, request_id]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        code: { type: string }
+        detail: { type: string }
+        instance: { type: string }
+        request_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [path, code, message]
+            properties:
+              path: { type: string, examples: ["price.amount_minor"] }
+              code: { type: string }
+              message: { type: string }
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { const: ok }
+    Version:
+      type: object
+      additionalProperties: false
+      required: [version, revision]
+      properties:
+        version: { type: string }
+        revision: { type: string }
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email: { type: string, maxLength: 254 }
+        password: { type: string, maxLength: 128 }
+    ChangePassword:
+      type: object
+      additionalProperties: false
+      required: [current_password, new_password]
+      properties:
+        current_password: { type: string, maxLength: 128 }
+        new_password: { type: string, minLength: 12, maxLength: 128 }
+    User:
+      type: object
+      additionalProperties: false
+      required: [id, gym_id, role, email, display_name, created_at]
+      properties:
+        id: { type: string }
+        gym_id: { type: string }
+        role: { enum: [member, staff] }
+        email: { type: string }
+        display_name: { type: string }
+        created_at: { type: string, format: date-time }
+    UserPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/User" } }
+        next_cursor: { type: [string, "null"] }
+    Session:
+      type: object
+      additionalProperties: false
+      required: [user, mfa, csrf_token, expires_at]
+      properties:
+        user: { oneOf: [ { $ref: "#/components/schemas/User" }, { type: "null" } ], description: "`null` for an anonymous session" }
+        mfa: { enum: [not_needed, enrollment_required, code_required, done], description: "`not_needed` for members and anonymous sessions" }
+        csrf_token: { type: string }
+        expires_at: { type: string, format: date-time, description: The absolute end }
+    TotpSecret:
+      type: object
+      additionalProperties: false
+      required: [secret, otpauth_uri]
+      properties:
+        secret: { type: string, description: Base32, pattern: "^[A-Z2-7]{32,}$" }
+        otpauth_uri: { type: string, description: For the QR code }
+    TotpCode:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: { type: string, pattern: "^[0-9]{6}$" }
+    MfaVerify:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      maxProperties: 1
+      properties:
+        code: { type: string, pattern: "^[0-9]{6}$" }
+        recovery_code: { type: string, maxLength: 64 }
+    MfaEnrolled:
+      type: object
+      additionalProperties: false
+      required: [recovery_codes, session]
+      properties:
+        recovery_codes: { type: array, minItems: 10, maxItems: 10, items: { type: string }, description: Shown only here }
+        session: { $ref: "#/components/schemas/Session" }
+    NewAccount:
+      type: object
+      additionalProperties: false
+      required: [email, password, display_name]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, minLength: 12, maxLength: 128 }
+        display_name: { type: string, minLength: 1, maxLength: 100 }
+    NewGym:
+      type: object
+      additionalProperties: false
+      required: [name, time_zone, staff]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        time_zone: { type: string, description: "IANA name", examples: [Europe/Berlin] }
+        staff: { $ref: "#/components/schemas/NewAccount" }
+    Gym:
+      type: object
+      additionalProperties: false
+      required: [id, name, time_zone]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        time_zone: { type: string }
+    GymCreated:
+      type: object
+      additionalProperties: false
+      required: [gym, staff]
+      properties:
+        gym: { $ref: "#/components/schemas/Gym" }
+        staff: { $ref: "#/components/schemas/User" }
+    NewPass:
+      type: object
+      additionalProperties: false
+      required: [member_id, valid_until]
+      properties:
+        member_id: { type: string }
+        valid_until: { type: string, format: date-time, description: "In the future, and at most one year away" }
+    Pass:
+      type: object
+      additionalProperties: false
+      required: [id, member_id, valid_until, created_at]
+      properties:
+        id: { type: string }
+        member_id: { type: string }
+        valid_until: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    Membership:
+      type: object
+      additionalProperties: false
+      required: [can_enter, can_book, pass_valid_until, subscription]
+      properties:
+        can_enter: { type: boolean }
+        can_book: { type: boolean }
+        pass_valid_until: { type: [string, "null"], format: date-time }
+        subscription: { oneOf: [ { $ref: "#/components/schemas/Subscription" }, { type: "null" } ], description: The one that is not cancelled }
+    Money:
+      type: object
+      additionalProperties: false
+      required: [amount_minor, currency]
+      properties:
+        amount_minor: { type: integer, minimum: 1, maximum: 10000000 }
+        currency: { type: string, pattern: "^[A-Z]{3}$" }
+    Interval:
+      enum: [month, day]
+      description: "`day` is for short trials. It counts from the exact time of the start, and lasts `BILLING_DAY_SECONDS`."
+    NewPlan:
+      type: object
+      additionalProperties: false
+      required: [name, price, interval]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        price: { $ref: "#/components/schemas/Money" }
+        interval: { $ref: "#/components/schemas/Interval" }
+    Plan:
+      type: object
+      additionalProperties: false
+      required: [id, gym_id, name, price, interval, created_at]
+      properties:
+        id: { type: string }
+        gym_id: { type: string }
+        name: { type: string }
+        price: { $ref: "#/components/schemas/Money" }
+        interval: { $ref: "#/components/schemas/Interval" }
+        created_at: { type: string, format: date-time }
+    PlanPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Plan" } }
+        next_cursor: { type: [string, "null"] }
+    BillingDates:
+      type: object
+      additionalProperties: false
+      required: [time_zone, data]
+      properties:
+        time_zone: { type: string }
+        data: { type: array, items: { $ref: "#/components/schemas/BillingDate" } }
+    BillingDate:
+      type: object
+      additionalProperties: false
+      required: [due_on, due_at]
+      properties:
+        due_on: { type: string, format: date, description: In the time zone of the gym }
+        due_at: { type: string, format: date-time }
+    SubscriptionStatus:
+      enum: [pending, active, past_due, cancelled]
+    NewSubscription:
+      type: object
+      additionalProperties: false
+      required: [plan_id, payment_method_token]
+      properties:
+        plan_id: { type: string }
+        payment_method_token: { type: string, minLength: 1, maxLength: 100, description: From the page of the payment provider. Never a card number. }
+    PaymentMethod:
+      type: object
+      additionalProperties: false
+      required: [payment_method_token]
+      properties:
+        payment_method_token: { type: string, minLength: 1, maxLength: 100, description: From the page of the payment provider. Never a card number. }
+    Subscription:
+      type: object
+      additionalProperties: false
+      required: [id, member_id, plan, status, cancel_at_period_end, cancelled_reason, current_period_start, current_period_end, next_payment_attempt_at, created_at, cancelled_at]
+      properties:
+        id: { type: string }
+        member_id: { type: string }
+        plan: { $ref: "#/components/schemas/Plan" }
+        status: { $ref: "#/components/schemas/SubscriptionStatus" }
+        cancel_at_period_end: { type: boolean }
+        cancelled_reason: { enum: [requested, payment_failed, refunded, null] }
+        current_period_start: { type: string, format: date-time }
+        current_period_end: { type: string, format: date-time, description: The next renewal is due then }
+        next_payment_attempt_at: { type: [string, "null"], format: date-time, description: Set while it is `past_due` and an attempt is planned }
+        created_at: { type: string, format: date-time }
+        cancelled_at: { type: [string, "null"], format: date-time }
+    SubscriptionPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Subscription" } }
+        next_cursor: { type: [string, "null"] }
+    Attempt:
+      type: object
+      additionalProperties: false
+      required: [at, payment_id, status, failure_code]
+      properties:
+        at: { type: string, format: date-time }
+        payment_id: { type: [string, "null"], description: "`null` as long as the provider has not answered" }
+        status: { enum: [pending, succeeded, failed, refunded] }
+        failure_code: { type: [string, "null"] }
+    Invoice:
+      type: object
+      additionalProperties: false
+      required: [id, subscription_id, period_start, period_end, amount, status, attempts, created_at, paid_at]
+      properties:
+        id: { type: string }
+        subscription_id: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        amount: { $ref: "#/components/schemas/Money" }
+        status: { enum: [open, paid, uncollectible, refunded] }
+        attempts: { type: array, items: { $ref: "#/components/schemas/Attempt" } }
+        created_at: { type: string, format: date-time }
+        paid_at: { type: [string, "null"], format: date-time }
+    InvoicePage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Invoice" } }
+        next_cursor: { type: [string, "null"] }
+    PaymentEvent:
+      type: object
+      required: [type, timestamp, data]
+      properties:
+        type: { type: string, examples: [payment.succeeded, payment.failed, payment.refunded] }
+        timestamp: { type: string, format: date-time }
+        data:
+          type: object
+          required: [payment_id, reference, amount_minor, currency]
+          properties:
+            payment_id: { type: string }
+            reference: { type: string, description: The one that you sent with the payment }
+            amount_minor: { type: integer }
+            currency: { type: string }
+            failure_code: { type: string, examples: [insufficient_funds] }
+    NewClass:
+      type: object
+      additionalProperties: false
+      required: [title, trainer_name, starts_at, duration_minutes, capacity]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 100 }
+        trainer_name: { type: string, minLength: 1, maxLength: 100 }
+        starts_at: { type: string, format: date-time, description: In the future }
+        duration_minutes: { type: integer, minimum: 5, maximum: 480 }
+        capacity: { type: integer, minimum: 1, maximum: 500 }
+    UpdateClass:
+      type: object
+      additionalProperties: false
+      required: [capacity]
+      properties:
+        capacity: { type: integer, minimum: 1, maximum: 500 }
+    Class:
+      type: object
+      additionalProperties: false
+      required: [id, title, trainer_name, starts_at, local_start, time_zone, duration_minutes, capacity, booked_count, offered_count, waitlist_count, status]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        trainer_name: { type: string }
+        starts_at: { type: string, format: date-time }
+        local_start: { type: string, description: Wall-clock time in the gym, examples: ["2027-03-01T18:30:00"] }
+        time_zone: { type: string }
+        duration_minutes: { type: integer }
+        capacity: { type: integer }
+        booked_count: { type: integer }
+        offered_count: { type: integer, description: Places that are kept for somebody who has an offer }
+        waitlist_count: { type: integer }
+        status: { enum: [scheduled, cancelled] }
+    ClassPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Class" } }
+        next_cursor: { type: [string, "null"] }
+    Person:
+      type: object
+      additionalProperties: false
+      required: [id, display_name]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+    Booking:
+      type: object
+      additionalProperties: false
+      required: [id, class_id, member, status, position, promotion, offer_expires_at, created_at, updated_at]
+      properties:
+        id: { type: string }
+        class_id: { type: string }
+        member: { $ref: "#/components/schemas/Person" }
+        status: { enum: [booked, waitlisted, offered, cancelled, expired], description: "`expired`: an offer was not accepted in time" }
+        position: { type: [integer, "null"], description: "1 is next. `null` unless `waitlisted`." }
+        promotion: { enum: [auto, offer, null], description: "What happens when it is their turn. `null` if they never waited." }
+        offer_expires_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    BookingPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Booking" } }
+        next_cursor: { type: [string, "null"] }
+    NewDevice:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+    Device:
+      type: object
+      additionalProperties: false
+      required: [id, name, prefix, created_at, last_seen_at, revoked_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix: { type: string, description: "The public part, to recognise the key" }
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: [string, "null"], format: date-time, description: Up to one minute behind }
+        revoked_at: { type: [string, "null"], format: date-time }
+    DevicePage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Device" } }
+        next_cursor: { type: [string, "null"] }
+    DeviceCreated:
+      type: object
+      additionalProperties: false
+      required: [id, name, prefix, created_at, last_seen_at, revoked_at, key]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix: { type: string, description: "The public part, to recognise the key" }
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: [string, "null"], format: date-time, description: Up to one minute behind }
+        revoked_at: { type: [string, "null"], format: date-time }
+        key: { type: string, pattern: "^gfd_[A-Za-z0-9]+_[A-Za-z0-9]{32,}$" }
+    CheckInCode:
+      type: object
+      additionalProperties: false
+      required: [code, expires_at]
+      properties:
+        code: { type: string, maxLength: 200 }
+        expires_at: { type: string, format: date-time }
+    NewCheckIn:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: { type: string, minLength: 1, maxLength: 500 }
+    CheckIn:
+      type: object
+      additionalProperties: false
+      required: [id, member, device_id, checked_in_at]
+      properties:
+        id: { type: string }
+        member: { $ref: "#/components/schemas/Person" }
+        device_id: { type: string }
+        checked_in_at: { type: string, format: date-time }
+    CheckInPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/CheckIn" } }
+        next_cursor: { type: [string, "null"] }
+    MyFlags:
+      type: object
+      additionalProperties: false
+      required: [flags]
+      properties:
+        flags: { type: object, additionalProperties: { type: boolean } }
+    PutFlag:
+      type: object
+      additionalProperties: false
+      required: [description, kind, owner, expires_on, enabled, percentage, gym_ids, client_visible]
+      properties:
+        description: { type: string, minLength: 1, maxLength: 500 }
+        kind: { enum: [release, ops] }
+        owner: { type: string, minLength: 1, maxLength: 100 }
+        expires_on: { type: [string, "null"], format: date, description: "Required for `release`. The flag still works afterwards, but a metric reports it." }
+        enabled: { type: boolean }
+        percentage: { type: number, minimum: 0, maximum: 100, description: At most two decimal places }
+        gym_ids: { type: array, maxItems: 1000, uniqueItems: true, items: { type: string } }
+        client_visible: { type: boolean }
+    Flag:
+      type: object
+      additionalProperties: false
+      required: [key, description, kind, owner, expires_on, enabled, percentage, gym_ids, client_visible, updated_at]
+      properties:
+        key: { type: string }
+        description: { type: string, minLength: 1, maxLength: 500 }
+        kind: { enum: [release, ops] }
+        owner: { type: string, minLength: 1, maxLength: 100 }
+        expires_on: { type: [string, "null"], format: date, description: "Required for `release`. The flag still works afterwards, but a metric reports it." }
+        enabled: { type: boolean }
+        percentage: { type: number, minimum: 0, maximum: 100, description: At most two decimal places }
+        gym_ids: { type: array, maxItems: 1000, uniqueItems: true, items: { type: string } }
+        client_visible: { type: boolean }
+        updated_at: { type: string, format: date-time }
+    FlagPage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/Flag" } }
+        next_cursor: { type: [string, "null"] }
+    FlagChange:
+      type: object
+      additionalProperties: false
+      required: [at, before, after]
+      properties:
+        at: { type: string, format: date-time }
+        before: { oneOf: [ { $ref: "#/components/schemas/Flag" }, { type: "null" } ] }
+        after: { oneOf: [ { $ref: "#/components/schemas/Flag" }, { type: "null" } ] }
+    FlagChangePage:
+      type: object
+      additionalProperties: false
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: "#/components/schemas/FlagChange" } }
+        next_cursor: { type: [string, "null"] }

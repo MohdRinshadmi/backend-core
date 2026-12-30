@@ -1,0 +1,2081 @@
+openapi: 3.1.0
+info:
+  title: LearnLoop API
+  version: 1.0.0
+  summary: Instructors upload video courses, and learners watch them.
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    The contract for capstone project 09. Conventions shared by all projects (errors, pagination, idempotency, request IDs, security
+    headers) are described in `16-capstone/BASELINE.md`, section 2. The messages in RabbitMQ are described in `asyncapi.yaml`.
+
+
+    Every response carries `X-Request-Id` and the baseline security headers. They are not repeated below. JSON bodies may have up to 64 KB.
+    Text that contains the character U+0000 gives `422`.
+
+
+    **Who may do what**
+
+
+    | Action | Everybody | Enrolled | Instructor of the course |
+
+    |---|---|---|---|
+
+    | Read published courses | yes | yes | yes |
+
+    | Watch a lesson with `free_preview` of a published course | yes | yes | yes |
+
+    | Watch the other lessons | 403, or 401 without a token | yes | yes |
+
+    | Report and read the own progress | 403 | yes | 403 |
+
+    | See drafts | 404 | | yes |
+
+    | Change the course, lessons, coupons | 403, or 404 for drafts | 403 | yes |
+
+    | See and use uploads and videos | 404 | 404 | yes |
+
+
+    There are no roles. Whoever creates a course is its instructor. A missing right gives `403` with the code `not_instructor` or
+    `not_enrolled`. The paths under `/operations` need the key of the operators in `X-Api-Key`.
+
+
+    **Files for the player.** The addresses from `POST /lessons/{lesson_id}/playback` lead to the CDN (`CDN_URL`), and not to this API. A
+    player only follows them, so their form is up to you. These rules hold for all of them:
+
+
+    | Rule | Value |
+
+    |---|---|
+
+    | Playlists | HLS (RFC 8216), `application/vnd.apple.mpegurl`, `Cache-Control: private, no-store` |
+
+    | Master playlist | One entry with `BANDWIDTH` and `RESOLUTION` for each rendition that was made |
+
+    | Media playlist | `#EXT-X-PLAYLIST-TYPE:VOD`, segments of about 4 s, `#EXT-X-ENDLIST` |
+
+    | Segments and posters | `Cache-Control: public, max-age=31536000, immutable`, `ETag`, and ranges with `206` |
+
+    | `X-Cache` | `HIT` or `MISS`, on segments and posters. Two people share the copy in the CDN, although their addresses differ |
+
+    | Signature missing, changed or over | `403`, also if the file is in the cache. The body does not matter |
+
+    | One signature | Opens one video, and nothing else |
+
+    | `Access-Control-Allow-Origin` | On all files, for the origins in `CORS_ORIGINS` |
+
+
+    **Order of checks.** Body size (`413`), broken JSON (`400`), token (`401`), existence (`404`), right (`403`), input (`422`), state
+    (`409`, `410`), load (`503`).
+servers:
+  - url: http://localhost:8080
+    description: Local development
+tags:
+  - name: operations
+    description: Health, version and metrics
+  - name: accounts
+    description: Accounts and access tokens
+  - name: courses
+    description: The catalog, and the desk of the instructor
+  - name: uploads
+    description: Videos on their way to the object storage
+  - name: videos
+    description: The state of the processing
+  - name: playback
+    description: Addresses for the player
+  - name: enrollments
+    description: Learners and coupons
+  - name: progress
+    description: How far a learner is
+  - name: dead letters
+    description: For the people who operate LearnLoop
+security:
+  - bearer: []
+paths:
+  /healthz:
+    get:
+      tags:
+        - operations
+      operationId: getHealth
+      summary: Liveness. No dependency checks.
+      security: []
+      responses:
+        "200":
+          description: The process can serve requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    const: ok
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /readyz:
+    get:
+      tags:
+        - operations
+      operationId: getReadiness
+      summary: Readiness. Checks PostgreSQL.
+      description: RabbitMQ, Redis and the object storage are not checked. Without them, people can still read the catalog and enroll.
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+          content:
+            application/json:
+              schema:
+                type: object
+        "503":
+          description: "`not_ready`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /version:
+    get:
+      tags:
+        - operations
+      operationId: getVersion
+      summary: Version and Git commit of the running build
+      security: []
+      responses:
+        "200":
+          description: Build information
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - revision
+                properties:
+                  version:
+                    type: string
+                  revision:
+                    type: string
+                    description: Git commit
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /metrics:
+    get:
+      tags:
+        - operations
+      operationId: getMetrics
+      summary: Prometheus metrics. May listen on a separate port.
+      security: []
+      description: >-
+        Besides the metrics of the baseline, the acceptance tests read these two. The first one belongs to the API, and the second one to
+        the worker that saves progress:
+
+
+        * `progress_events_total`: reports that were accepted
+
+        * `progress_rows_written_total`: rows of progress that were written to PostgreSQL
+
+
+        No label contains the ID of a video, a lesson or a person.
+      responses:
+        "200":
+          description: Prometheus text format
+          content:
+            text/plain:
+              schema:
+                type: string
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /auth/register:
+    post:
+      tags:
+        - accounts
+      operationId: register
+      summary: Create an account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Registration"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "409":
+          description: "`email_taken`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /auth/login:
+    post:
+      tags:
+        - accounts
+      operationId: login
+      summary: Get an access token
+      description: Ten wrong passwords for one address within 15 minutes are the limit. Then `429`, on all instances.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - email
+                - password
+              properties:
+                email:
+                  type: string
+                password:
+                  type: string
+              additionalProperties: false
+      responses:
+        "200":
+          description: Signed in
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - access_token
+                  - token_type
+                  - expires_in
+                properties:
+                  access_token:
+                    type: string
+                    description: JWT, valid for `ACCESS_TOKEN_TTL_SECONDS`
+                  token_type:
+                    const: Bearer
+                  expires_in:
+                    type: integer
+        "401":
+          description: "`invalid_credentials`. The same answer and about the same time for an unknown address"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "429":
+          description: "`rate_limited`"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /courses:
+    get:
+      tags:
+        - courses
+      operationId: listCourses
+      summary: Published courses, newest first
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          headers:
+            Cache-Control:
+              required: true
+              description: "`public, max-age=60`. The answer is the same for everybody, also with a token"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CourseSummary"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags:
+        - courses
+      operationId: createCourse
+      summary: Create a draft
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CourseInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Course"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/courses:
+    get:
+      tags:
+        - courses
+      operationId: listMyCourses
+      summary: Courses that I teach, with drafts, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CourseSummary"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /courses/{course_id}:
+    parameters:
+      - $ref: "#/components/parameters/CourseId"
+    get:
+      tags:
+        - courses
+      operationId: getCourse
+      summary: One course with its lessons
+      description: "A draft exists only for its instructor. It is sent with `Cache-Control: private, no-store`, and a published course with
+        `public, max-age=60`."
+      security:
+        - {}
+        - bearer: []
+      responses:
+        "200":
+          description: The course
+          headers:
+            Cache-Control:
+              required: true
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Course"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags:
+        - courses
+      operationId: updateCourse
+      summary: Change or publish a course
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CoursePatch"
+      responses:
+        "200":
+          description: The course
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Course"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`course_not_ready`: a course needs at least one lesson, and every lesson needs a video that is ready. Or `already_published`:
+            a published course does not become a draft again"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /courses/{course_id}/lessons:
+    parameters:
+      - $ref: "#/components/parameters/CourseId"
+    post:
+      tags:
+        - courses
+      operationId: createLesson
+      summary: Add a lesson at the end
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LessonInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lesson"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /lessons/{lesson_id}:
+    parameters:
+      - $ref: "#/components/parameters/LessonId"
+    get:
+      tags:
+        - courses
+      operationId: getLesson
+      summary: One lesson with its videos, for the instructor
+      responses:
+        "200":
+          description: The lesson
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Lesson"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /lessons/{lesson_id}/uploads:
+    parameters:
+      - $ref: "#/components/parameters/LessonId"
+    post:
+      tags:
+        - uploads
+      operationId: createUpload
+      summary: Announce a video
+      description: The bytes go directly to the object storage. If the lesson already has a video, learners keep seeing it until the new one is ready.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UploadInput"
+      responses:
+        "201":
+          description: The upload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Upload"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: "`video_too_large`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /uploads/{upload_id}:
+    parameters:
+      - $ref: "#/components/parameters/UploadId"
+    get:
+      tags:
+        - uploads
+      operationId: getUpload
+      summary: How far an upload is
+      description: Only the instructor of the course sees it. For others, it does not exist.
+      responses:
+        "200":
+          description: The upload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Upload"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags:
+        - uploads
+      operationId: cancelUpload
+      summary: Cancel an upload, and delete its parts
+      responses:
+        "204":
+          description: Cancelled, now or before
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`upload_completed`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /uploads/{upload_id}/part-urls:
+    parameters:
+      - $ref: "#/components/parameters/UploadId"
+    post:
+      tags:
+        - uploads
+      operationId: signParts
+      summary: Addresses for the next parts
+      description: Each address accepts a `PUT` with the bytes of this part, for `PART_URL_TTL_SECONDS`. Can be repeated, for example if a part
+        got lost.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - part_numbers
+              properties:
+                part_numbers:
+                  type: array
+                  items:
+                    type: integer
+                    minimum: 1
+                  minItems: 1
+                  maxItems: 100
+                  uniqueItems: true
+              additionalProperties: false
+      responses:
+        "200":
+          description: One address for each number, in the same order
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - part_number
+                        - size
+                        - url
+                        - expires_at
+                      properties:
+                        part_number:
+                          type: integer
+                        size:
+                          type: integer
+                          description: Exactly this many bytes
+                        url:
+                          type: string
+                          format: uri
+                        expires_at:
+                          type: string
+                          format: date-time
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`upload_completed`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "410":
+          description: "`upload_expired` or `upload_cancelled`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /uploads/{upload_id}/complete:
+    parameters:
+      - $ref: "#/components/parameters/UploadId"
+    post:
+      tags:
+        - uploads
+      operationId: completeUpload
+      summary: All parts are there
+      description: The service asks the storage, and does not believe the client. Repeating it gives the same video.
+      responses:
+        "202":
+          description: The video. The workers begin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Video"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`upload_incomplete`: a part is missing, or has the wrong size"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "410":
+          description: "`upload_expired` or `upload_cancelled`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /videos/{video_id}:
+    parameters:
+      - $ref: "#/components/parameters/VideoId"
+    get:
+      tags:
+        - videos
+      operationId: getVideo
+      summary: How far the processing is
+      description: Only the instructor of the course sees it.
+      responses:
+        "200":
+          description: The video
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Video"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /lessons/{lesson_id}/playback:
+    parameters:
+      - $ref: "#/components/parameters/LessonId"
+    post:
+      tags:
+        - playback
+      operationId: createPlayback
+      summary: Get addresses to watch a lesson
+      security:
+        - {}
+        - bearer: []
+      responses:
+        "201":
+          description: Valid until `expires_at`
+          headers:
+            Cache-Control:
+              required: true
+              description: "`private, no-store`"
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Playback"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          description: "`not_enrolled`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`video_not_ready`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /enrollments:
+    post:
+      tags:
+        - enrollments
+      operationId: createEnrollment
+      summary: Enroll in a course, with or without a coupon
+      description: If this fails for any reason, no use of the coupon is lost.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - course_id
+              properties:
+                course_id:
+                  type: string
+                coupon_code:
+                  type: string
+                  maxLength: 40
+                  description: Capital letters do not matter. An unknown code gives `422` for this field
+              additionalProperties: false
+      responses:
+        "201":
+          description: Enrolled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Enrollment"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`already_enrolled`, `own_course`, `coupon_exhausted`, `coupon_expired` or `coupon_inactive`. Checked in this order"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /me/enrollments:
+    get:
+      tags:
+        - enrollments
+      operationId: listEnrollments
+      summary: My enrollments, newest first, with the cancelled ones
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Enrollment"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /enrollments/{enrollment_id}:
+    parameters:
+      - $ref: "#/components/parameters/EnrollmentId"
+    delete:
+      tags:
+        - enrollments
+      operationId: cancelEnrollment
+      summary: Cancel, and give the use of the coupon back
+      description: Possible until `refundable_until`. No new addresses for videos from now on. Old ones work until they end.
+      responses:
+        "204":
+          description: Cancelled, now or before
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`refund_period_over`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /courses/{course_id}/coupons:
+    parameters:
+      - $ref: "#/components/parameters/CourseId"
+    post:
+      tags:
+        - enrollments
+      operationId: createCoupon
+      summary: Create a coupon
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CouponInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`code_taken`, in this course"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - enrollments
+      operationId: listCoupons
+      summary: All coupons of a course, newest first
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Coupon"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /coupons/{coupon_id}:
+    parameters:
+      - $ref: "#/components/parameters/CouponId"
+    patch:
+      tags:
+        - enrollments
+      operationId: updateCoupon
+      summary: Switch a coupon off, or change its limit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                active:
+                  type: boolean
+                max_redemptions:
+                  type: integer
+                  minimum: 1
+                  maximum: 1000000
+              additionalProperties: false
+      responses:
+        "200":
+          description: The coupon
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Coupon"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`limit_below_redeemed`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /lessons/{lesson_id}/progress:
+    parameters:
+      - $ref: "#/components/parameters/LessonId"
+    put:
+      tags:
+        - progress
+      operationId: reportProgress
+      summary: Tell how far I am. Players send this every 5 seconds
+      description: |-
+        The answer comes before PostgreSQL knows it. See the README for what can get lost.
+
+        * Reports of one `session_id` are ordered by `sequence`. An older one never moves the position back, but its `watched` still counts.
+        * Between two sessions, for example two devices, the report that arrives last sets the position.
+        * `watched` is added to what was watched before. Overlaps count once. So a report may be sent twice.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProgressInput"
+      responses:
+        "204":
+          description: Accepted
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          description: "`not_enrolled`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        "503":
+          description: "`overloaded`: more progress waits than `PROGRESS_BUFFER_MAX`. Or `progress_unavailable`, while Redis is down. The player keeps
+            its ranges and sends them later"
+          headers:
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags:
+        - progress
+      operationId: getProgress
+      summary: My progress in a lesson. Contains everything that was accepted
+      responses:
+        "200":
+          description: The progress. Zero if there is none
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Progress"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          description: "`not_enrolled`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /courses/{course_id}/progress:
+    parameters:
+      - $ref: "#/components/parameters/CourseId"
+    get:
+      tags:
+        - progress
+      operationId: getCourseProgress
+      summary: My progress in a course
+      responses:
+        "200":
+          description: The progress
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CourseProgress"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          description: "`not_enrolled`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters:
+    get:
+      tags:
+        - dead letters
+      operationId: listDeadLetters
+      summary: Messages that nobody could process, newest first
+      security:
+        - operator: []
+      parameters:
+        - $ref: "#/components/parameters/VideoFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DeadLetter"
+                  next_cursor:
+                    type:
+                      - string
+                      - "null"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "422":
+          $ref: "#/components/responses/ValidationFailed"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters/{dead_letter_id}/replay:
+    parameters:
+      - $ref: "#/components/parameters/DeadLetterId"
+    post:
+      tags:
+        - dead letters
+      operationId: replayDeadLetter
+      summary: Try it again, with a fresh number of attempts
+      security:
+        - operator: []
+      responses:
+        "202":
+          description: It is in its queue again
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeadLetter"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "`already_replayed`"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        4XX:
+          $ref: "#/components/responses/Problem"
+  /operations/dead-letters/{dead_letter_id}:
+    parameters:
+      - $ref: "#/components/parameters/DeadLetterId"
+    delete:
+      tags:
+        - dead letters
+      operationId: deleteDeadLetter
+      summary: Give up
+      description: The video of this message becomes `failed` with `processing_failed`, if it still waits for it.
+      security:
+        - operator: []
+      responses:
+        "204":
+          description: Deleted
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        4XX:
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: From `POST /auth/login`
+    operator:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+      description: The key whose SHA-256 is in `OPERATOR_KEY_SHA256`
+  headers:
+    RetryAfter:
+      description: Seconds to wait
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    WWWAuthenticate:
+      description: "`Bearer`"
+      required: true
+      schema:
+        type: string
+  parameters:
+    CourseId:
+      name: course_id
+      in: path
+      required: true
+      description: ID of the course
+      schema:
+        type: string
+    LessonId:
+      name: lesson_id
+      in: path
+      required: true
+      description: ID of the lesson
+      schema:
+        type: string
+    UploadId:
+      name: upload_id
+      in: path
+      required: true
+      description: ID of the upload
+      schema:
+        type: string
+    VideoId:
+      name: video_id
+      in: path
+      required: true
+      description: ID of the video
+      schema:
+        type: string
+    EnrollmentId:
+      name: enrollment_id
+      in: path
+      required: true
+      description: ID of the enrollment
+      schema:
+        type: string
+    CouponId:
+      name: coupon_id
+      in: path
+      required: true
+      description: ID of the coupon
+      schema:
+        type: string
+    DeadLetterId:
+      name: dead_letter_id
+      in: path
+      required: true
+      description: ID of the dead letter
+      schema:
+        type: string
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Entries per page
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: "`next_cursor` of the page before"
+      schema:
+        type: string
+    VideoFilter:
+      name: video_id
+      in: query
+      required: false
+      description: Only messages about this video
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Makes repeating this request safe, see the baseline
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+  responses:
+    Unauthenticated:
+      description: "`unauthenticated`. No credentials, or wrong ones"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticate"
+    Forbidden:
+      description: "`not_instructor`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: "`not_found`. It does not exist, or the caller may not know that it does"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ValidationFailed:
+      description: "`validation_failed` with every invalid field in `errors`, or `invalid_cursor`, `unsupported_filter`, `idempotency_key_reused`"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    Problem:
+      description: Any other client error, such as `malformed_json` (400), `method_not_allowed` (405, with `Allow`),
+        `idempotency_request_in_progress` (409), `payload_too_large` (413) or `unsupported_media_type` (415)
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem details
+      required:
+        - type
+        - title
+        - status
+        - code
+        - request_id
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Stable and machine-readable
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            type: object
+            required:
+              - path
+              - code
+              - message
+            properties:
+              path:
+                type: string
+                examples:
+                  - price.amount_minor
+              code:
+                type: string
+              message:
+                type: string
+    Money:
+      type: object
+      required:
+        - amount_minor
+        - currency
+      properties:
+        amount_minor:
+          type: integer
+          minimum: 0
+          maximum: 100000000
+        currency:
+          type: string
+          pattern: ^[A-Z]{3}$
+          description: ISO 4217
+      additionalProperties: false
+    Registration:
+      type: object
+      required:
+        - email
+        - password
+        - display_name
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          minLength: 12
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 100
+      additionalProperties: false
+    User:
+      type: object
+      required:
+        - id
+        - email
+        - display_name
+        - created_at
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+        display_name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    CourseInput:
+      type: object
+      required:
+        - title
+        - description
+        - price
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 10000
+          description: Plain text
+        price:
+          $ref: "#/components/schemas/Money"
+      additionalProperties: false
+    CoursePatch:
+      type: object
+      minProperties: 1
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 10000
+          description: Plain text
+        price:
+          $ref: "#/components/schemas/Money"
+          description: Valid for new enrollments
+        status:
+          enum:
+            - draft
+            - published
+          type: string
+      additionalProperties: false
+    CourseSummary:
+      type: object
+      required:
+        - id
+        - title
+        - description
+        - price
+        - status
+        - instructor
+        - lesson_count
+        - duration_seconds
+        - created_at
+        - published_at
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        price:
+          $ref: "#/components/schemas/Money"
+        status:
+          enum:
+            - draft
+            - published
+          type: string
+        instructor:
+          type: object
+          required:
+            - id
+            - display_name
+          properties:
+            id:
+              type: string
+            display_name:
+              type: string
+        lesson_count:
+          type: integer
+        duration_seconds:
+          type: number
+          description: Of all videos that are ready
+        created_at:
+          type: string
+          format: date-time
+        published_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    Course:
+      type: object
+      required:
+        - id
+        - title
+        - description
+        - price
+        - status
+        - instructor
+        - lesson_count
+        - duration_seconds
+        - created_at
+        - published_at
+        - lessons
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        price:
+          $ref: "#/components/schemas/Money"
+        status:
+          enum:
+            - draft
+            - published
+          type: string
+        instructor:
+          type: object
+          required:
+            - id
+            - display_name
+          properties:
+            id:
+              type: string
+            display_name:
+              type: string
+        lesson_count:
+          type: integer
+        duration_seconds:
+          type: number
+          description: Of all videos that are ready
+        created_at:
+          type: string
+          format: date-time
+        published_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        lessons:
+          type: array
+          items:
+            type: object
+            required:
+              - id
+              - title
+              - position
+              - free_preview
+              - duration_seconds
+            properties:
+              id:
+                type: string
+              title:
+                type: string
+              position:
+                type: integer
+              free_preview:
+                type: boolean
+              duration_seconds:
+                type:
+                  - number
+                  - "null"
+                description: "`null` if no video is ready"
+          description: In their order
+    LessonInput:
+      type: object
+      required:
+        - title
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        free_preview:
+          type: boolean
+          default: false
+          description: Everybody may watch it, also without an account
+      additionalProperties: false
+    Lesson:
+      type: object
+      required:
+        - id
+        - course_id
+        - title
+        - position
+        - free_preview
+        - video
+        - next_video
+        - created_at
+      properties:
+        id:
+          type: string
+        course_id:
+          type: string
+        title:
+          type: string
+        position:
+          type: integer
+          description: Counts from 1
+        free_preview:
+          type: boolean
+        video:
+          oneOf:
+            - $ref: "#/components/schemas/Video"
+            - type: "null"
+          description: What learners see. Always `ready`
+        next_video:
+          oneOf:
+            - $ref: "#/components/schemas/Video"
+            - type: "null"
+          description: The newest video, while it is `processing` or if it has `failed`. An older upload that is finished later never replaces a newer
+            one
+        created_at:
+          type: string
+          format: date-time
+    UploadInput:
+      type: object
+      required:
+        - file_name
+        - size
+      properties:
+        file_name:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Only for people. It is never part of a path or a key
+        size:
+          type: integer
+          minimum: 1
+          description: Bytes. At most `MAX_VIDEO_BYTES`
+        sha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: If it is there, the worker compares it with the stored file
+      additionalProperties: false
+    Upload:
+      type: object
+      required:
+        - id
+        - lesson_id
+        - status
+        - file_name
+        - size
+        - part_size
+        - part_count
+        - uploaded_parts
+        - video_id
+        - created_at
+        - expires_at
+      properties:
+        id:
+          type: string
+        lesson_id:
+          type: string
+        status:
+          enum:
+            - uploading
+            - completed
+            - cancelled
+            - expired
+          type: string
+        file_name:
+          type: string
+        size:
+          type: integer
+        part_size:
+          type: integer
+          description: Size of every part except the last
+        part_count:
+          type: integer
+        uploaded_parts:
+          type: array
+          items:
+            type: object
+            required:
+              - part_number
+              - size
+            properties:
+              part_number:
+                type: integer
+              size:
+                type: integer
+          description: Sorted by number, as the storage knows them. Empty when the upload is over
+        video_id:
+          type:
+            - string
+            - "null"
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: "`UPLOAD_TTL_SECONDS` after the creation"
+    Video:
+      type: object
+      required:
+        - id
+        - lesson_id
+        - status
+        - duration_seconds
+        - width
+        - height
+        - failure
+        - steps
+        - created_at
+        - ready_at
+      properties:
+        id:
+          type: string
+        lesson_id:
+          type: string
+        status:
+          enum:
+            - processing
+            - ready
+            - failed
+          type: string
+        duration_seconds:
+          type:
+            - number
+            - "null"
+          description: Known after `probe`
+        width:
+          type:
+            - integer
+            - "null"
+        height:
+          type:
+            - integer
+            - "null"
+        failure:
+          oneOf:
+            - type: object
+              required:
+                - code
+                - message
+              properties:
+                code:
+                  enum:
+                    - not_a_video
+                    - broken_video
+                    - video_too_long
+                    - checksum_mismatch
+                    - processing_failed
+                  type: string
+                message:
+                  type: string
+                  description: For the instructor. Contains no output of tools, no paths and no host names
+            - type: "null"
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/Step"
+          description: Always these six, in this order
+        created_at:
+          type: string
+          format: date-time
+        ready_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    Step:
+      type: object
+      required:
+        - name
+        - status
+        - attempts
+        - percent
+        - started_at
+        - finished_at
+      properties:
+        name:
+          enum:
+            - probe
+            - transcode_360
+            - transcode_540
+            - transcode_720
+            - thumbnails
+            - publish
+          type: string
+        status:
+          enum:
+            - waiting
+            - running
+            - retrying
+            - done
+            - skipped
+            - failed
+          type: string
+          description: "`skipped`: the video is smaller than this rendition. Videos are never made larger, but `transcode_360` always runs"
+        attempts:
+          type: integer
+          description: How often a worker has begun
+        percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Updated at least every 5 s while it runs
+        started_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: Begin of the last attempt
+        finished_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    Playback:
+      type: object
+      required:
+        - video_id
+        - manifest_url
+        - poster_url
+        - expires_at
+      properties:
+        video_id:
+          type: string
+        manifest_url:
+          type: string
+          format: uri
+          description: HLS. Below `CDN_URL`
+        poster_url:
+          type: string
+          format: uri
+          description: JPEG. Below `CDN_URL`
+        expires_at:
+          type: string
+          format: date-time
+          description: "`PLAYBACK_TTL_SECONDS` from now"
+    Enrollment:
+      type: object
+      required:
+        - id
+        - course_id
+        - status
+        - list_price
+        - price
+        - coupon_code
+        - refundable_until
+        - created_at
+        - cancelled_at
+      properties:
+        id:
+          type: string
+        course_id:
+          type: string
+        status:
+          enum:
+            - active
+            - cancelled
+          type: string
+        list_price:
+          $ref: "#/components/schemas/Money"
+        price:
+          $ref: "#/components/schemas/Money"
+          description: "`list_price` minus the discount. The discount is rounded down to whole minor units"
+        coupon_code:
+          type:
+            - string
+            - "null"
+          description: As the instructor wrote it
+        refundable_until:
+          type: string
+          format: date-time
+          description: "`REFUND_SECONDS` after the creation"
+        created_at:
+          type: string
+          format: date-time
+        cancelled_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    CouponInput:
+      type: object
+      required:
+        - code
+        - percent_off
+        - max_redemptions
+      properties:
+        code:
+          type: string
+          pattern: ^[A-Za-z0-9-]{3,40}$
+          description: Unique in the course, without regard to capital letters
+        percent_off:
+          type: integer
+          minimum: 1
+          maximum: 100
+        max_redemptions:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+      additionalProperties: false
+    Coupon:
+      type: object
+      required:
+        - id
+        - course_id
+        - code
+        - percent_off
+        - max_redemptions
+        - expires_at
+        - redeemed
+        - active
+        - created_at
+      properties:
+        id:
+          type: string
+        course_id:
+          type: string
+        code:
+          type: string
+          pattern: ^[A-Za-z0-9-]{3,40}$
+          description: Unique in the course, without regard to capital letters
+        percent_off:
+          type: integer
+          minimum: 1
+          maximum: 100
+        max_redemptions:
+          type: integer
+          minimum: 1
+          maximum: 1000000
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        redeemed:
+          type: integer
+          description: Uses by active enrollments. Never more than `max_redemptions`
+        active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+    ProgressInput:
+      type: object
+      description: Positions may be at most one second behind the end of the video. Others give `422`
+      required:
+        - session_id
+        - sequence
+        - position_seconds
+        - watched
+      properties:
+        session_id:
+          type: string
+          minLength: 8
+          maxLength: 64
+          description: Random, new each time the player opens
+        sequence:
+          type: integer
+          minimum: 0
+          description: Counts up in this session
+        position_seconds:
+          type: number
+          minimum: 0
+        watched:
+          type: array
+          items:
+            type: array
+            items:
+              type: number
+              minimum: 0
+            minItems: 2
+            maxItems: 2
+            description: From and to, in seconds. `from` is smaller than `to`
+          maxItems: 50
+          description: What was really played since the last report, without jumps
+      additionalProperties: false
+    Progress:
+      type: object
+      required:
+        - lesson_id
+        - position_seconds
+        - watched_seconds
+        - completed
+        - updated_at
+      properties:
+        lesson_id:
+          type: string
+        position_seconds:
+          type: number
+        watched_seconds:
+          type: number
+          description: Every second of the video counts once
+        completed:
+          type: boolean
+          description: At least 90% of the video was watched. Stays `true`
+        updated_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+    CourseProgress:
+      type: object
+      required:
+        - course_id
+        - completed_lessons
+        - total_lessons
+        - lessons
+      properties:
+        course_id:
+          type: string
+        completed_lessons:
+          type: integer
+        total_lessons:
+          type: integer
+        lessons:
+          type: array
+          items:
+            $ref: "#/components/schemas/Progress"
+          description: All lessons, in their order
+    DeadLetter:
+      type: object
+      required:
+        - id
+        - queue
+        - reason
+        - video_id
+        - step
+        - attempts
+        - error
+        - payload
+        - died_at
+        - replayed_at
+      properties:
+        id:
+          type: string
+        queue:
+          type: string
+          description: Where the message was
+          examples:
+            - video.transcode
+        reason:
+          enum:
+            - invalid_message
+            - retries_exhausted
+            - delivery_limit
+          type: string
+          description: "`invalid_message`: not JSON, wrong fields, or a video or step that does not exist. `delivery_limit`: the worker died with it
+            again and again"
+        video_id:
+          type:
+            - string
+            - "null"
+        step:
+          type:
+            - string
+            - "null"
+        attempts:
+          type: integer
+        error:
+          type: string
+          description: The last error, for operators
+        payload:
+          type: string
+          description: The message as it was, at most 10,000 characters
+        died_at:
+          type: string
+          format: date-time
+        replayed_at:
+          type:
+            - string
+            - "null"
+          format: date-time

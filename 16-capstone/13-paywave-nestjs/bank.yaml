@@ -1,0 +1,116 @@
+openapi: 3.1.0
+info:
+  title: FakeBank
+  version: 1.0.0
+  summary: The bank behind PayWave. It does not exist.
+  license:
+    name: MIT
+    identifier: MIT
+  description: >-
+    You do not build this for production. The acceptance tests play this role, and for your own development you write a small fake with the
+    same contract (milestone M5).
+
+
+    FakeBank tells PayWave about deposits (`POST /bank/deposits`). PayWave tells FakeBank about payouts. Each of them belongs to a
+    **settlement**. When a settlement is closed, there is a file with all of its lines. The file is right, and the messages before it may
+    have been lost.
+
+
+    **The file** is CSV in UTF-8, with this first line: `type,reference,amount_minor,currency`. `type` is `deposit` or `payout`. For a
+    deposit, `reference` is the `bank_reference`, and for a payout it is the ID of your transfer. The last line is `end,<number of lines
+    before>,<sum of amount_minor>,EUR`. A file without a right last line is not complete.
+servers:
+  - url: http://localhost:18113
+    description: BANK_URL
+tags:
+  - name: bank
+    description: Payouts and settlements
+security:
+  - bearer: []
+paths:
+  /v1/payouts:
+    post:
+      tags:
+        - bank
+      operationId: createPayout
+      summary: Send money to a bank account
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: The same key always gives the same payout
+          schema:
+            type: string
+            maxLength: 255
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - reference
+                - iban
+                - account_holder
+                - amount_minor
+                - currency
+              properties:
+                reference:
+                  type: string
+                  description: The ID of your transfer
+                iban:
+                  type: string
+                account_holder:
+                  type: string
+                amount_minor:
+                  type: integer
+                currency:
+                  type: string
+      responses:
+        "201":
+          description: Accepted, and part of this settlement
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - reference
+                  - settlement_id
+                properties:
+                  reference:
+                    type: string
+                  settlement_id:
+                    type: string
+        4XX:
+          description: Refused, for example because the account is closed. This is final, and no money was sent
+        5XX:
+          description: Accepted or not. Ask again with the same key
+  /v1/settlements/{settlement_id}:
+    parameters:
+      - name: settlement_id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      tags:
+        - bank
+      operationId: getSettlement
+      summary: The file of a closed settlement
+      responses:
+        "200":
+          description: The file. It can have 50,000 lines
+          content:
+            text/csv:
+              schema:
+                type: string
+        4XX:
+          description: Unknown, or not closed yet. This is final
+        5XX:
+          description: Try again
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: BANK_API_KEY
